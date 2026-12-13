@@ -45,7 +45,17 @@ AI coding agents generate Pull Requests up to 3x faster than human engineers can
 
 ---
 
-## Build from Source
+## Quick Install
+
+### Pre-built Binaries (No Rust required)
+Download the latest archive for Windows, macOS, or Linux from [GitHub Releases](https://github.com/Ryan-Falcao/mizuchi/releases/latest) and add `mizu` to your `PATH`.
+
+### Via Cargo
+```bash
+cargo install --git https://github.com/Ryan-Falcao/mizuchi.git
+```
+
+### Build from Source
 
 Requires Rust (`rustc` & `cargo`, edition 2021) and `git`.
 

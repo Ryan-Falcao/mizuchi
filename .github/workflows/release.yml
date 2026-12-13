@@ -17,10 +17,10 @@ jobs:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
             archive: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
-          - os: macos-13
+          - os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
           - os: windows-latest
@@ -44,10 +44,13 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          tar -czf "dist/mizuchi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-            -C "target/${{ matrix.target }}/release" mizu mizuchi
-          sha256sum "dist/mizuchi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz" \
-            > "dist/mizuchi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz.sha256"
+          ARCHIVE="dist/mizuchi-${{ github.ref_name }}-${{ matrix.target }}.tar.gz"
+          tar -czf "$ARCHIVE" -C "target/${{ matrix.target }}/release" mizu mizuchi
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          else
+            shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+          fi
 
       - name: Package Windows archive
         if: matrix.archive == 'zip'
