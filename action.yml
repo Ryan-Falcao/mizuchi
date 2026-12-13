@@ -1,5 +1,8 @@
 name: "Mizuchi (mizu) Semantic Impact Diff"
 description: "Deterministic Rust + tree-sitter semantic impact, blast radius, and security boundary analyzer for Pull Requests"
+branding:
+  icon: "shield"
+  color: "blue"
 
 inputs:
   base-ref:

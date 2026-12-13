@@ -4,6 +4,11 @@ version = "0.7.0"
 edition = "2021"
 description = "Deterministic Semantic Impact & Blast Radius Analyzer for Pull Requests — written in Rust + tree-sitter"
 license = "MIT"
+repository = "https://github.com/Ryan-Falcao/mizuchi"
+homepage = "https://github.com/Ryan-Falcao/mizuchi"
+readme = "README.md"
+keywords = ["git", "diff", "tree-sitter", "static-analysis", "mcp"]
+categories = ["command-line-utilities", "development-tools"]
 
 [lib]
 name = "mizuchi"

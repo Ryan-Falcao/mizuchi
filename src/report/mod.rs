@@ -221,6 +221,11 @@ fn render_markdown<W: Write>(out: &mut W, rep: &ImpactReport) -> io::Result<()> 
         writeln!(out, "```")?;
     }
 
+    writeln!(
+        out,
+        "\n---\n*Analyzed deterministically by [Mizuchi (`mizu`)](https://github.com/Ryan-Falcao/mizuchi)*"
+    )?;
+
     Ok(())
 }
 
