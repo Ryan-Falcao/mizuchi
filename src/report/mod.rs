@@ -1,12 +1,14 @@
 use std::io::{self, Write};
 
 use crate::analysis::{ImpactReport, Severity};
+use crate::cli::MIZU_VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReportFormat {
     Cli,
     Markdown,
     Json,
+    Sarif,
 }
 
 fn write_json_escaped<W: Write>(out: &mut W, s: &str) -> io::Result<()> {
@@ -300,6 +302,192 @@ fn render_json<W: Write>(out: &mut W, rep: &ImpactReport) -> io::Result<()> {
     writeln!(out, "}}")
 }
 
+struct SarifRuleSpec {
+    id: &'static str,
+    name: &'static str,
+    short_desc: &'static str,
+    full_desc: &'static str,
+    default_level: &'static str,
+    security_severity: &'static str,
+    tags: &'static [&'static str],
+}
+
+const SARIF_RULES: &[SarifRuleSpec] = &[
+    SarifRuleSpec {
+        id: "AUTH-DROP",
+        name: "AuthDrop",
+        short_desc: "Authentication or authorization guard removed from HTTP route",
+        full_desc: "An existing HTTP route previously protected by an authentication decorator, middleware, hook, or session check is now unguarded.",
+        default_level: "error",
+        security_severity: "9.0",
+        tags: &["security", "authorization", "external/cwe/cwe-306"],
+    },
+    SarifRuleSpec {
+        id: "PUBLIC-ROUTE",
+        name: "PublicRoute",
+        short_desc: "New sensitive HTTP route introduced without auth guard",
+        full_desc: "A newly added mutating or sensitive HTTP endpoint has no detected authentication guard, middleware, or decorator.",
+        default_level: "error",
+        security_severity: "7.5",
+        tags: &["security", "api", "external/cwe/cwe-306"],
+    },
+    SarifRuleSpec {
+        id: "CONTRACT-BREAK",
+        name: "ContractBreak",
+        short_desc: "Public API contract modified or removed",
+        full_desc: "A public function, method, interface, or type changed its signature, return type, sync/async contract, or was removed.",
+        default_level: "error",
+        security_severity: "7.0",
+        tags: &["correctness", "breaking-change", "api"],
+    },
+    SarifRuleSpec {
+        id: "NEW-SIDE-EFFECT",
+        name: "NewSideEffect",
+        short_desc: "New runtime side effect introduced in function",
+        full_desc: "A function introduced new shell execution, database, network, filesystem, or environment side effects.",
+        default_level: "warning",
+        security_severity: "6.5",
+        tags: &["security", "side-effect"],
+    },
+    SarifRuleSpec {
+        id: "UNCOVERED-DIFF",
+        name: "UncoveredDiff",
+        short_desc: "High-impact module modified without test updates",
+        full_desc: "A module with downstream dependents or risk findings was modified with zero test files updated in the diff.",
+        default_level: "warning",
+        security_severity: "4.0",
+        tags: &["maintainability", "testing"],
+    },
+    SarifRuleSpec {
+        id: "DEPS-DRIFT",
+        name: "DepsDrift",
+        short_desc: "Dependency manifest drift or supply-chain risk detected",
+        full_desc: "A dependency manifest (package.json, pyproject.toml, requirements.txt, Cargo.toml) added, changed, or removed packages, custom indexes, or install lifecycle scripts.",
+        default_level: "warning",
+        security_severity: "6.0",
+        tags: &["security", "supply-chain", "dependencies"],
+    },
+];
+
+fn sarif_level(sev: Severity) -> &'static str {
+    match sev {
+        Severity::Critical | Severity::High => "error",
+        Severity::Medium => "warning",
+        Severity::Info => "note",
+    }
+}
+
+fn render_sarif<W: Write>(out: &mut W, rep: &ImpactReport) -> io::Result<()> {
+    writeln!(out, "{{")?;
+    writeln!(
+        out,
+        "  \"$schema\": \"https://json.schemastore.org/sarif-2.1.0.json\","
+    )?;
+    writeln!(out, "  \"version\": \"2.1.0\",")?;
+    writeln!(out, "  \"runs\": [")?;
+    writeln!(out, "    {{")?;
+    writeln!(out, "      \"tool\": {{")?;
+    writeln!(out, "        \"driver\": {{")?;
+    writeln!(out, "          \"name\": \"Mizuchi\",")?;
+    write!(out, "          \"semanticVersion\": ")?;
+    write_json_escaped(out, MIZU_VERSION)?;
+    writeln!(out, ",")?;
+    writeln!(
+        out,
+        "          \"informationUri\": \"https://github.com/Ryan-Falcao/mizuchi\","
+    )?;
+    writeln!(out, "          \"rules\": [")?;
+    for (i, rule) in SARIF_RULES.iter().enumerate() {
+        writeln!(out, "            {{")?;
+        write!(out, "              \"id\": ")?;
+        write_json_escaped(out, rule.id)?;
+        writeln!(out, ",")?;
+        write!(out, "              \"name\": ")?;
+        write_json_escaped(out, rule.name)?;
+        writeln!(out, ",")?;
+        write!(out, "              \"shortDescription\": {{ \"text\": ")?;
+        write_json_escaped(out, rule.short_desc)?;
+        writeln!(out, " }},")?;
+        write!(out, "              \"fullDescription\": {{ \"text\": ")?;
+        write_json_escaped(out, rule.full_desc)?;
+        writeln!(out, " }},")?;
+        write!(out, "              \"defaultConfiguration\": {{ \"level\": ")?;
+        write_json_escaped(out, rule.default_level)?;
+        writeln!(out, " }},")?;
+        writeln!(out, "              \"properties\": {{")?;
+        write!(out, "                \"security-severity\": ")?;
+        write_json_escaped(out, rule.security_severity)?;
+        writeln!(out, ",")?;
+        write!(out, "                \"tags\": [")?;
+        for (ti, tag) in rule.tags.iter().enumerate() {
+            if ti > 0 {
+                out.write_all(b", ")?;
+            }
+            write_json_escaped(out, tag)?;
+        }
+        writeln!(out, "]")?;
+        writeln!(out, "              }}")?;
+        let comma = if i + 1 < SARIF_RULES.len() { "," } else { "" };
+        writeln!(out, "            }}{comma}")?;
+    }
+    writeln!(out, "          ]")?;
+    writeln!(out, "        }}")?;
+    writeln!(out, "      }},")?;
+
+    writeln!(out, "      \"results\": [")?;
+    for (i, f) in rep.findings.iter().enumerate() {
+        let uri = f.file_path.replace('\\', "/");
+        let msg = format!("{} — {}", f.title, f.detail);
+        writeln!(out, "        {{")?;
+        write!(out, "          \"ruleId\": ")?;
+        write_json_escaped(out, f.code.label())?;
+        writeln!(out, ",")?;
+        write!(out, "          \"level\": ")?;
+        write_json_escaped(out, sarif_level(f.severity))?;
+        writeln!(out, ",")?;
+        write!(out, "          \"message\": {{ \"text\": ")?;
+        write_json_escaped(out, &msg)?;
+        writeln!(out, " }},")?;
+        writeln!(out, "          \"locations\": [")?;
+        writeln!(out, "            {{")?;
+        writeln!(out, "              \"physicalLocation\": {{")?;
+        write!(out, "                \"artifactLocation\": {{ \"uri\": ")?;
+        write_json_escaped(out, &uri)?;
+        writeln!(out, " }},")?;
+        writeln!(
+            out,
+            "                \"region\": {{ \"startLine\": {} }}",
+            f.line.max(1)
+        )?;
+        writeln!(out, "              }}")?;
+        writeln!(out, "            }}")?;
+        writeln!(out, "          ],")?;
+        writeln!(out, "          \"properties\": {{")?;
+        write!(out, "            \"severity\": ")?;
+        write_json_escaped(out, f.severity.label())?;
+        writeln!(out, ",")?;
+        write!(out, "            \"symbol\": ")?;
+        write_json_escaped(out, &f.symbol_name)?;
+        writeln!(out, ",")?;
+        writeln!(out, "            \"blast_radius\": {},", f.blast_radius)?;
+        write!(out, "            \"affected_files\": [")?;
+        for (ai, af) in f.affected_files.iter().enumerate() {
+            if ai > 0 {
+                out.write_all(b", ")?;
+            }
+            write_json_escaped(out, af)?;
+        }
+        writeln!(out, "]")?;
+        writeln!(out, "          }}")?;
+        let comma = if i + 1 < rep.findings.len() { "," } else { "" };
+        writeln!(out, "        }}{comma}")?;
+    }
+    writeln!(out, "      ]")?;
+    writeln!(out, "    }}")?;
+    writeln!(out, "  ]")?;
+    writeln!(out, "}}")
+}
+
 pub fn render_report<W: Write>(
     stream: &mut W,
     rep: &ImpactReport,
@@ -310,5 +498,6 @@ pub fn render_report<W: Write>(
         ReportFormat::Cli => render_cli(stream, rep, use_color),
         ReportFormat::Markdown => render_markdown(stream, rep),
         ReportFormat::Json => render_json(stream, rep),
+        ReportFormat::Sarif => render_sarif(stream, rep),
     }
 }

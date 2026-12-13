@@ -16,7 +16,7 @@ fn print_help() {
            --repo <path>          Path to git repository (default: .)\n  \
            --base <ref>           Base git ref (default: HEAD~1)\n  \
            --head <ref>           Head git ref or WORKTREE (default: HEAD)\n  \
-           --format <fmt>         Output format: cli | markdown | json (default: cli)\n  \
+           --format <fmt>         Output format: cli | markdown | json | sarif (default: cli)\n  \
            --lang <lang>          Language filter: auto | python | ts (default: auto)\n  \
            --fail-on <sev>        Exit with code 2 if findings >= severity (critical | high | medium)\n  \
            --no-color             Disable ANSI color output\n  \
@@ -26,6 +26,7 @@ fn print_help() {
            mizu diff main..HEAD\n  \
            mizu diff --base main --head WORKTREE\n  \
            mizu diff main..HEAD --format markdown > pr-comment.md\n  \
+           mizu diff main..HEAD --format sarif > mizu.sarif\n  \
            mizu diff main..HEAD --fail-on critical"
     );
 }
@@ -82,6 +83,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     "cli" => fmt = ReportFormat::Cli,
                     "markdown" | "md" => fmt = ReportFormat::Markdown,
                     "json" => fmt = ReportFormat::Json,
+                    "sarif" => fmt = ReportFormat::Sarif,
                     other => {
                         eprintln!("mizu: invalid format '{other}'");
                         return ExitCode::from(1);

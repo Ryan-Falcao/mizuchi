@@ -1,3 +1,5 @@
+pub mod deps;
+
 use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::time::Instant;
@@ -33,6 +35,7 @@ pub enum FindingCode {
     ContractBreak,
     NewSideEffect,
     UncoveredDiff,
+    DepsDrift,
 }
 
 impl FindingCode {
@@ -43,6 +46,7 @@ impl FindingCode {
             Self::ContractBreak => "CONTRACT-BREAK",
             Self::NewSideEffect => "NEW-SIDE-EFFECT",
             Self::UncoveredDiff => "UNCOVERED-DIFF",
+            Self::DepsDrift => "DEPS-DRIFT",
         }
     }
 }
@@ -272,6 +276,45 @@ pub fn analyze_diff(
         };
 
         let Some(adapter) = adapter else {
+            // Check if this is a supported dependency manifest (package.json, pyproject.toml, requirements*.txt, Cargo.toml)
+            if let Some(mkind) = deps::classify_manifest(&cf.path) {
+                if deps::manifest_matches_lang_filter(mkind, registry.filter_name()) {
+                    fi.is_supported = true;
+                    out.analyzed_files += 1;
+
+                    let base_src = if cf.kind != GitChangeKind::Added {
+                        let bpath = if cf.kind == GitChangeKind::Renamed {
+                            cf.old_path.as_deref().unwrap_or(&cf.path)
+                        } else {
+                            &cf.path
+                        };
+                        git::read_blob(repo_str, Some(base_str), bpath)
+                    } else {
+                        None
+                    };
+                    let head_src = if cf.kind != GitChangeKind::Deleted {
+                        git::read_blob(repo_str, Some(head_str), &cf.path)
+                    } else {
+                        None
+                    };
+
+                    let (is_cosmetic, dep_findings) = deps::analyze_manifest_diff(
+                        &cf.path,
+                        mkind,
+                        base_src.as_deref(),
+                        head_src.as_deref(),
+                    );
+                    if is_cosmetic {
+                        fi.is_cosmetic = true;
+                        out.cosmetic_files += 1;
+                    } else {
+                        fi.risk_score += 2;
+                        for f in dep_findings {
+                            add_finding(&mut out, &mut fi, f);
+                        }
+                    }
+                }
+            }
             out.file_impacts.push(fi);
             continue;
         };

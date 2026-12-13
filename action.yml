@@ -18,6 +18,10 @@ inputs:
     description: "Language filter (auto | python | ts)"
     required: false
     default: "auto"
+  sarif-file:
+    description: "Optional path to also write a SARIF 2.1.0 report for GitHub Code Scanning (e.g. mizu.sarif)"
+    required: false
+    default: ""
 
 runs:
   using: "composite"
@@ -33,6 +37,13 @@ runs:
         FAIL_ARG=""
         if [ "${{ inputs.fail-on }}" != "none" ]; then
           FAIL_ARG="--fail-on ${{ inputs.fail-on }}"
+        fi
+        if [ -n "${{ inputs.sarif-file }}" ]; then
+          "${{ github.action_path }}/target/release/mizu" diff \
+            --base "${{ inputs.base-ref }}" \
+            --head "${{ inputs.head-ref }}" \
+            --lang "${{ inputs.lang }}" \
+            --format sarif > "${{ inputs.sarif-file }}"
         fi
         "${{ github.action_path }}/target/release/mizu" diff \
           --base "${{ inputs.base-ref }}" \

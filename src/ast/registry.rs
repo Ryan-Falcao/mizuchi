@@ -6,6 +6,7 @@ static PYTHON_ADAPTER: PythonAdapter = PythonAdapter;
 static TS_ADAPTER: TsAdapter = TsAdapter;
 
 pub struct LangRegistry {
+    filter_name: &'static str,
     adapters: &'static [&'static dyn LangAdapter],
 }
 
@@ -17,6 +18,7 @@ impl LangRegistry {
     /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS).
     pub fn default_registry() -> Self {
         Self {
+            filter_name: "auto",
             adapters: ALL_ADAPTERS,
         }
     }
@@ -26,13 +28,19 @@ impl LangRegistry {
         match lang_name {
             None | Some("auto") | Some("all") => Some(Self::default_registry()),
             Some("python") | Some("py") => Some(Self {
+                filter_name: "python",
                 adapters: PYTHON_ONLY,
             }),
             Some("ts") | Some("typescript") | Some("js") | Some("javascript") => Some(Self {
+                filter_name: "ts",
                 adapters: TS_ONLY,
             }),
             _ => None,
         }
+    }
+
+    pub fn filter_name(&self) -> &'static str {
+        self.filter_name
     }
 
     /// Finds the first adapter matching the given file path.

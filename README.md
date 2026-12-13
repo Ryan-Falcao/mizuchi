@@ -24,7 +24,7 @@ AI coding agents generate Pull Requests up to 3x faster than human engineers can
 
 ---
 
-## Features (v0.2 — Python + TypeScript / JavaScript)
+## Features (v0.3 — Python + TypeScript / JavaScript + SARIF 2.1 + Supply-Chain Drift)
 
 - **Polyglot Multi-Language Engine:** Automatically analyzes Python (`.py`) and TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts`).
 - **Zero-Noise Cosmetic Filtering:** Computes normalized semantic AST hashes (ignoring comments, blank lines, Prettier/Ruff/Black formatting, semicolons, trailing commas, and quote style churn) so reviewers can skip cosmetic files safely.
@@ -35,7 +35,8 @@ AI coding agents generate Pull Requests up to 3x faster than human engineers can
   - `CONTRACT-BREAK` (**CRITICAL / HIGH**): Detects removed public functions/classes/methods, parameter signature changes, return type shifts, TS `export interface`/`type` edits, and sync ↔ async flips — escalated to `CRITICAL` when downstream callers exist.
   - `NEW-SIDE-EFFECT` (**HIGH / MEDIUM**): Flags functions introducing new `SHELL/EXEC` (`subprocess`, `child_process`, `eval`), `DATABASE` (`cursor.execute`, `prisma.*`, `db.query`), `NETWORK` (`requests`, `fetch`, `axios`), `FILESYSTEM` (`open`, `fs.*`), or `ENV` (`os.environ`, `process.env`) side effects.
   - `UNCOVERED-DIFF` (**MEDIUM**): Flags high-impact modified modules when no test files were updated in the diff.
-- **Multiple Renderers:** ANSI CLI output, GitHub PR Markdown (including auto-generated **Mermaid Blast Radius graph**), and machine-readable JSON.
+  - `DEPS-DRIFT` (**CRITICAL / HIGH / MEDIUM**): Detects dependency manifest drift across `package.json`, `pyproject.toml`, `requirements*.txt`, and `Cargo.toml` — flagging added/removed/major-bumped packages, unpinned/URL specs (`*`, `latest`, `git+`), custom Python index URLs (`--extra-index-url`), and suspicious npm lifecycle scripts (`preinstall`/`postinstall`).
+- **Multiple Renderers:** ANSI CLI output, GitHub PR Markdown (including auto-generated **Mermaid Blast Radius graph**), machine-readable JSON, and **SARIF 2.1.0** for GitHub Code Scanning.
 - **Safe Systems-First Rust Architecture:** `#![forbid(unsafe_code)]`, trait-based `LangAdapter` polymorphism, `LangRegistry`, zero shell-quoting bugs (`std::process::Command`), and `cargo clippy` clean across Linux, macOS, and Windows.
 
 ---
@@ -74,6 +75,9 @@ mizu diff main..HEAD --format markdown
 # Output structured JSON for CI or AI coding agents
 mizu diff main..HEAD --format json
 
+# Output SARIF 2.1.0 for GitHub Code Scanning
+mizu diff main..HEAD --format sarif > mizu.sarif
+
 # Enforce CI quality gate (exits with code 2 on CRITICAL findings)
 mizu diff main..HEAD --fail-on critical
 ```
@@ -102,9 +106,10 @@ src/
 │   ├── python.rs          # Native tree-sitter Python AST & route/symbol extractor
 │   └── ts.rs              # Native tree-sitter TS/TSX/JS AST (Express/Fastify/NestJS/Next.js)
 ├── analysis/
-│   └── mod.rs             # Reverse dependency graph, BFS Blast Radius & 5 detectors
+│   ├── mod.rs             # Reverse dependency graph, BFS Blast Radius & detectors
+│   └── deps.rs            # Dependency manifest drift detector (package.json, pyproject, requirements, Cargo.toml)
 └── report/
-    └── mod.rs             # CLI, Markdown (+Mermaid), and JSON renderers
+    └── mod.rs             # CLI, Markdown (+Mermaid), JSON, and SARIF 2.1.0 renderers
 ```
 
 ---
@@ -113,5 +118,5 @@ src/
 
 - [x] **v0.1:** Core engine, Python AST analyzer, Blast Radius BFS, 5 deterministic detectors, CLI/Markdown/JSON renderers, CI + GitHub Action.
 - [x] **v0.2:** TypeScript / JavaScript adapter (`tree-sitter-typescript` + `tsx` for Express/Fastify/NestJS/Next.js), multi-language `LangRegistry`, Mizuchi (`mizu`) identity, and full migration to safe Rust (`#![forbid(unsafe_code)]`).
-- [ ] **v0.3:** SARIF 2.1 output for GitHub Code Scanning & dependency manifest (`pyproject.toml` / `package.json`) drift detector.
+- [x] **v0.3:** SARIF 2.1.0 output (`--format sarif`) for GitHub Code Scanning & dependency manifest (`package.json`, `pyproject.toml`, `requirements*.txt`, `Cargo.toml`) drift detector (`DEPS-DRIFT`).
 - [ ] **v0.4:** Multi-threaded parallel file parsing (`rayon`) for 10,000+ file monorepos.
