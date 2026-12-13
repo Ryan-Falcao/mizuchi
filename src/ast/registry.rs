@@ -1,4 +1,5 @@
 use crate::ast::go_lang::GoAdapter;
+use crate::ast::java_lang::JavaAdapter;
 use crate::ast::python::PythonAdapter;
 use crate::ast::rust_lang::RustAdapter;
 use crate::ast::ts::TsAdapter;
@@ -8,21 +9,28 @@ static PYTHON_ADAPTER: PythonAdapter = PythonAdapter;
 static TS_ADAPTER: TsAdapter = TsAdapter;
 static RUST_ADAPTER: RustAdapter = RustAdapter;
 static GO_ADAPTER: GoAdapter = GoAdapter;
+static JAVA_ADAPTER: JavaAdapter = JavaAdapter;
 
 pub struct LangRegistry {
     filter_name: &'static str,
     adapters: &'static [&'static dyn LangAdapter],
 }
 
-static ALL_ADAPTERS: &[&dyn LangAdapter] =
-    &[&PYTHON_ADAPTER, &TS_ADAPTER, &RUST_ADAPTER, &GO_ADAPTER];
+static ALL_ADAPTERS: &[&dyn LangAdapter] = &[
+    &PYTHON_ADAPTER,
+    &TS_ADAPTER,
+    &RUST_ADAPTER,
+    &GO_ADAPTER,
+    &JAVA_ADAPTER,
+];
 static PYTHON_ONLY: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER];
 static TS_ONLY: &[&dyn LangAdapter] = &[&TS_ADAPTER];
 static RUST_ONLY: &[&dyn LangAdapter] = &[&RUST_ADAPTER];
 static GO_ONLY: &[&dyn LangAdapter] = &[&GO_ADAPTER];
+static JAVA_ONLY: &[&dyn LangAdapter] = &[&JAVA_ADAPTER];
 
 impl LangRegistry {
-    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS, Rust, Go).
+    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS, Rust, Go, Java).
     pub fn default_registry() -> Self {
         Self {
             filter_name: "auto",
@@ -30,7 +38,7 @@ impl LangRegistry {
         }
     }
 
-    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`, `"rust"`, `"rs"`, `"go"`, `"golang"`).
+    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`, `"rust"`, `"rs"`, `"go"`, `"golang"`, `"java"`).
     pub fn by_name(lang_name: Option<&str>) -> Option<Self> {
         match lang_name {
             None | Some("auto") | Some("all") => Some(Self::default_registry()),
@@ -49,6 +57,10 @@ impl LangRegistry {
             Some("go") | Some("golang") => Some(Self {
                 filter_name: "go",
                 adapters: GO_ONLY,
+            }),
+            Some("java") => Some(Self {
+                filter_name: "java",
+                adapters: JAVA_ONLY,
             }),
             _ => None,
         }
@@ -89,4 +101,8 @@ pub fn rust_adapter() -> &'static dyn LangAdapter {
 
 pub fn go_adapter() -> &'static dyn LangAdapter {
     &GO_ADAPTER
+}
+
+pub fn java_adapter() -> &'static dyn LangAdapter {
+    &JAVA_ADAPTER
 }

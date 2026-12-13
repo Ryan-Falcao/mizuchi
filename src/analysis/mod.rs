@@ -8,6 +8,7 @@ use rayon::prelude::*;
 
 use crate::ast::registry::LangRegistry;
 use crate::ast::{FileAnalysis, LangAdapter, RouteInfo, SideEffects, SymbolInfo};
+use crate::config::MizuConfig;
 use crate::core::contains_icase;
 use crate::git::{self, GitChangeKind};
 
@@ -124,7 +125,15 @@ fn file_references_symbol(fa: &FileAnalysis, short_name: &str) -> bool {
         || fa.imports.iter().any(|imp| imp.imported_sym == short_name)
 }
 
-fn add_finding(rep: &mut ImpactReport, fi: &mut FileImpact, f: Finding) {
+fn add_finding(rep: &mut ImpactReport, fi: &mut FileImpact, f: Finding, config: &MizuConfig) {
+    if !config.rules.is_enabled(f.code) {
+        return;
+    }
+    if let Some(min_sev) = config.min_severity {
+        if f.severity < min_sev {
+            return;
+        }
+    }
     fi.finding_count += 1;
     match f.severity {
         Severity::Critical => {
@@ -150,12 +159,27 @@ pub fn analyze_diff(
     head_ref: &str,
     registry: &LangRegistry,
 ) -> Option<ImpactReport> {
+    let config = MizuConfig::load_from_repo(repo_path);
+    analyze_diff_with_config(repo_path, base_ref, head_ref, registry, &config)
+}
+
+pub fn analyze_diff_with_config(
+    repo_path: &str,
+    base_ref: &str,
+    head_ref: &str,
+    registry: &LangRegistry,
+    config: &MizuConfig,
+) -> Option<ImpactReport> {
     let t0 = Instant::now();
     let repo_str = if repo_path.is_empty() { "." } else { repo_path };
     let base_str = if base_ref.is_empty() { "HEAD~1" } else { base_ref };
     let head_str = if head_ref.is_empty() { "HEAD" } else { head_ref };
 
-    let changed = git::get_changed_files(repo_str, Some(base_str), Some(head_str))?;
+    let changed: Vec<git::GitChangedFile> =
+        git::get_changed_files(repo_str, Some(base_str), Some(head_str))?
+            .into_iter()
+            .filter(|cf| !config.is_ignored(&cf.path))
+            .collect();
 
     let mut out = ImpactReport {
         repo_path: repo_str.to_string(),
@@ -378,7 +402,7 @@ pub fn analyze_diff(
                 } else {
                     fi.risk_score += 2;
                     for f in findings {
-                        add_finding(&mut out, &mut fi, f);
+                        add_finding(&mut out, &mut fi, f, config);
                     }
                 }
                 out.file_impacts.push(fi);
@@ -457,7 +481,7 @@ pub fn analyze_diff(
                                 blast_radius: fi.blast_radius,
                                 affected_files: fi.affected_files.clone(),
                             };
-                            add_finding(&mut out, &mut fi, f);
+                            add_finding(&mut out, &mut fi, f, config);
                         }
                     }
                 }
@@ -467,7 +491,10 @@ pub fn analyze_diff(
         if let Some(hfa) = &head_fa {
             for hr in &hfa.routes {
                 let br = base_fa.as_ref().and_then(|bfa| find_route_match(bfa, hr));
-                if br.is_none() && !hr.has_auth_guard {
+                if br.is_none()
+                    && !hr.has_auth_guard
+                    && !config.is_allowlisted_public_route(&hr.path)
+                {
                     let sensitive = matches!(
                         hr.method.as_str(),
                         "POST" | "PUT" | "PATCH" | "DELETE"
@@ -493,7 +520,7 @@ pub fn analyze_diff(
                             blast_radius: fi.blast_radius,
                             affected_files: Vec::new(),
                         };
-                        add_finding(&mut out, &mut fi, f);
+                        add_finding(&mut out, &mut fi, f, config);
                     }
                 }
             }
@@ -546,7 +573,7 @@ pub fn analyze_diff(
                             blast_radius: eff_blast,
                             affected_files: eff_list,
                         };
-                        add_finding(&mut out, &mut fi, f);
+                        add_finding(&mut out, &mut fi, f, config);
                         continue;
                     }
 
@@ -615,7 +642,7 @@ pub fn analyze_diff(
                                 blast_radius: eff_blast,
                                 affected_files: eff_list.clone(),
                             };
-                            add_finding(&mut out, &mut fi, f);
+                            add_finding(&mut out, &mut fi, f, config);
                         }
                     }
 
@@ -637,7 +664,7 @@ pub fn analyze_diff(
                             blast_radius: eff_blast,
                             affected_files: eff_list,
                         };
-                        add_finding(&mut out, &mut fi, f);
+                        add_finding(&mut out, &mut fi, f, config);
                     }
                 }
             }
@@ -665,7 +692,7 @@ pub fn analyze_diff(
                             blast_radius: fi.blast_radius,
                             affected_files: Vec::new(),
                         };
-                        add_finding(&mut out, &mut fi, f);
+                        add_finding(&mut out, &mut fi, f, config);
                     }
                 }
             }
@@ -687,7 +714,7 @@ pub fn analyze_diff(
                 blast_radius: fi.blast_radius,
                 affected_files: Vec::new(),
             };
-            add_finding(&mut out, &mut fi, f);
+            add_finding(&mut out, &mut fi, f, config);
         }
 
         out.file_impacts.push(fi);

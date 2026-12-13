@@ -10,6 +10,7 @@ pub enum ManifestKind {
     RequirementsTxt,
     CargoToml,
     GoMod,
+    PomXml,
 }
 
 #[derive(Debug, Clone)]
@@ -79,6 +80,9 @@ pub fn classify_manifest(path: &str) -> Option<ManifestKind> {
     if base == "go.mod" {
         return Some(ManifestKind::GoMod);
     }
+    if base == "pom.xml" {
+        return Some(ManifestKind::PomXml);
+    }
     if base.ends_with(".txt")
         && (base == "requirements.txt"
             || base.starts_with("requirements-")
@@ -101,6 +105,7 @@ pub fn manifest_matches_lang_filter(kind: ManifestKind, lang_filter: &str) -> bo
         "ts" | "typescript" | "js" | "javascript" => matches!(kind, ManifestKind::PackageJson),
         "rust" | "rs" => matches!(kind, ManifestKind::CargoToml),
         "go" | "golang" => matches!(kind, ManifestKind::GoMod),
+        "java" => matches!(kind, ManifestKind::PomXml),
         _ => true,
     }
 }
@@ -746,6 +751,86 @@ fn parse_go_mod(src: &str) -> ManifestSnapshot {
     snap
 }
 
+fn extract_xml_tag<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = line.find(&open)? + open.len();
+    let end = line[start..].find(&close)? + start;
+    Some(line[start..end].trim())
+}
+
+fn parse_pom_xml(src: &str) -> ManifestSnapshot {
+    let mut snap = ManifestSnapshot::default();
+    let mut in_dep = false;
+    let mut group_id = String::new();
+    let mut artifact_id = String::new();
+    let mut version = String::new();
+    let mut scope = String::new();
+    let mut dep_line = 1u32;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx as u32 + 1;
+        let line = raw_line.trim();
+        if line.starts_with("<!--") {
+            continue;
+        }
+        if line.contains("<dependency>") {
+            in_dep = true;
+            group_id.clear();
+            artifact_id.clear();
+            version.clear();
+            scope.clear();
+            dep_line = line_no;
+            continue;
+        }
+        if in_dep {
+            if let Some(g) = extract_xml_tag(line, "groupId") {
+                group_id = g.to_string();
+            }
+            if let Some(a) = extract_xml_tag(line, "artifactId") {
+                artifact_id = a.to_string();
+            }
+            if let Some(v) = extract_xml_tag(line, "version") {
+                version = v.to_string();
+            }
+            if let Some(s) = extract_xml_tag(line, "scope") {
+                scope = s.to_string();
+            }
+            if line.contains("</dependency>") {
+                in_dep = false;
+                if !artifact_id.is_empty() {
+                    let name = if group_id.is_empty() {
+                        artifact_id.clone()
+                    } else {
+                        format!("{group_id}:{artifact_id}")
+                    };
+                    let sec = if scope == "test" {
+                        "dev-dependencies"
+                    } else {
+                        "dependencies"
+                    };
+                    let spec = if version.is_empty() {
+                        "managed".to_string()
+                    } else {
+                        version.clone()
+                    };
+                    snap.deps.insert(
+                        format!("{sec}:{name}"),
+                        DepEntry {
+                            name,
+                            spec,
+                            section: sec.to_string(),
+                            line: dep_line,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    snap
+}
+
 fn parse_manifest(kind: ManifestKind, src: &str) -> ManifestSnapshot {
     match kind {
         ManifestKind::PackageJson => parse_package_json(src),
@@ -753,6 +838,7 @@ fn parse_manifest(kind: ManifestKind, src: &str) -> ManifestSnapshot {
         ManifestKind::PyprojectToml => parse_pyproject_toml(src),
         ManifestKind::RequirementsTxt => parse_requirements_txt(src),
         ManifestKind::GoMod => parse_go_mod(src),
+        ManifestKind::PomXml => parse_pom_xml(src),
     }
 }
 

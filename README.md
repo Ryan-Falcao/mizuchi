@@ -24,19 +24,20 @@ AI coding agents generate Pull Requests up to 3x faster than human engineers can
 
 ---
 
-## Features (v0.5 — Python + TypeScript/JS + Rust + Go + Rayon + SARIF 2.1)
+## Features (v0.6 — Python + TypeScript/JS + Rust + Go + Java + `.mizuchi.toml` + SARIF 2.1)
 
-- **Polyglot Multi-Language Engine:** Automatically analyzes **Python** (`.py`), **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), **Rust** (`.rs`), and **Go** (`.go`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts|rust|go`).
+- **Polyglot Multi-Language Engine:** Automatically analyzes **Python** (`.py`), **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), **Rust** (`.rs`), **Go** (`.go`), and **Java** (`.java`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts|rust|go|java`).
+- **Per-Repository Configuration (`.mizuchi.toml`):** Configure glob `ignore` paths, toggle individual detectors (`[rules]`), allowlist intentional public routes (`[auth].public_routes`), set default `lang`, `fail_on`, and `min_severity` (or pass `--config <path>`).
 - **Multi-Core Parallelism (`rayon`):** Repository file indexing, AST parsing, reverse dependency graph construction, and diff parsing all execute in parallel across CPU cores with 100% deterministic output ordering.
 - **Zero-Noise Cosmetic Filtering:** Computes normalized semantic AST hashes (ignoring comments, blank lines, Prettier/Ruff/Black/`rustfmt`/`gofmt` formatting, semicolons, trailing commas, and quote style churn) so reviewers can skip cosmetic files safely.
-- **Dependency Graph & Blast Radius:** Indexes repository imports/re-exports (Python relative imports, TS/JS relative imports, `.js` ESM specifiers, `index.ts` barrel re-exports, `@/` path aliases, Rust `use crate::`/`super::`/`self::`/`mod`, and Go module package imports) and computes transitive blast radius via BFS.
+- **Dependency Graph & Blast Radius:** Indexes repository imports/re-exports (Python, TS/JS, Rust, Go packages, and Java packages/classes) and computes transitive blast radius via BFS.
 - **Deterministic Risk Detectors:**
-  - `AUTH-DROP` (**CRITICAL**): Detects removed auth guards across FastAPI/Flask (`@login_required`, `Depends(...)`), Express/Fastify (`router.use(auth)`, middleware args, `preHandler` hooks), NestJS (`@UseGuards(...)`, `@Public()` override), Next.js App Router / Pages API (`getServerSession()`, `withAuth(...)`), Rust Axum/Actix/Rocket (`.layer(...)`, `#[protect]`, `AuthUser`/`Claims` extractors), and Go `net/http`/Gin/Echo/Fiber (`r.Use(...)`, `r.Group(...)`, middleware args, wrapper HOFs).
-  - `PUBLIC-ROUTE` (**HIGH**): Flags newly introduced mutating/sensitive HTTP routes without auth guards.
-  - `CONTRACT-BREAK` (**CRITICAL / HIGH**): Detects removed public functions/classes/methods, parameter signature changes, return type shifts, TS `export interface`/`type`, Rust `pub struct`/`enum`/`trait`/`type`, and Go exported `func`/`method`/`struct`/`interface` edits, plus sync ↔ async flips — escalated to `CRITICAL` when downstream callers exist.
-  - `NEW-SIDE-EFFECT` (**HIGH / MEDIUM**): Flags functions introducing new `SHELL/EXEC` (`subprocess`, `child_process`, `Command::new`, `exec.Command`, `eval`), `DATABASE` (`cursor.execute`, `prisma.*`, `sqlx::*`, `db.Exec`/`db.Query`), `NETWORK` (`requests`, `fetch`, `axios`, `reqwest::*`, `http.Get`/`Post`), `FILESYSTEM` (`open`, `fs.*`, `std::fs::*`, `os.WriteFile`), or `ENV` (`os.environ`, `process.env`, `std::env::var`, `os.Getenv`) side effects.
+  - `AUTH-DROP` (**CRITICAL**): Detects removed auth guards across FastAPI/Flask, Express/Fastify, NestJS, Next.js App Router / Pages API, Rust Axum/Actix/Rocket, Go `net/http`/Gin/Echo/Fiber, and Java Spring Boot / JAX-RS (`@PreAuthorize`, `@Secured`, `@RolesAllowed`, `@PermitAll`).
+  - `PUBLIC-ROUTE` (**HIGH**): Flags newly introduced mutating/sensitive HTTP routes without auth guards (respecting `[auth].public_routes` allowlists).
+  - `CONTRACT-BREAK` (**CRITICAL / HIGH**): Detects removed public functions/classes/methods, parameter signature changes, return type shifts, TS `interface`/`type`, Rust `struct`/`enum`/`trait`, Go exported `func`/`struct`/`interface`, and Java `public` methods/`record` edits, plus sync ↔ async flips — escalated to `CRITICAL` when downstream callers exist.
+  - `NEW-SIDE-EFFECT` (**HIGH / MEDIUM**): Flags functions introducing new `SHELL/EXEC`, `DATABASE`, `NETWORK`, `FILESYSTEM`, or `ENV` side effects across all 5 languages.
   - `UNCOVERED-DIFF` (**MEDIUM**): Flags high-impact modified modules when no test files were updated in the diff.
-  - `DEPS-DRIFT` (**CRITICAL / HIGH / MEDIUM**): Detects dependency manifest drift across `package.json`, `pyproject.toml`, `requirements*.txt`, `Cargo.toml`, and `go.mod` — flagging added/removed/major-bumped packages, unpinned/URL specs (`*`, `latest`, `git+`), custom Python index URLs (`--extra-index-url`), and suspicious npm lifecycle scripts (`preinstall`/`postinstall`).
+  - `DEPS-DRIFT` (**CRITICAL / HIGH / MEDIUM**): Detects dependency manifest drift across `package.json`, `pyproject.toml`, `requirements*.txt`, `Cargo.toml`, `go.mod`, and `pom.xml`.
 - **Multiple Renderers:** ANSI CLI output, GitHub PR Markdown (including auto-generated **Mermaid Blast Radius graph**), machine-readable JSON, and **SARIF 2.1.0** for GitHub Code Scanning.
 - **Safe Systems-First Rust Architecture:** `#![forbid(unsafe_code)]`, trait-based `LangAdapter` polymorphism, `LangRegistry`, zero shell-quoting bugs (`std::process::Command`), and `cargo clippy` clean across Linux, macOS, and Windows.
 
@@ -67,8 +68,11 @@ mizu diff main..HEAD
 # Analyze uncommitted local changes against HEAD
 mizu diff --base HEAD --head WORKTREE
 
-# Scope to a single language (auto | python | ts | rust | go)
-mizu diff main..HEAD --lang go
+# Scope to a single language (auto | python | ts | rust | go | java)
+mizu diff main..HEAD --lang java
+
+# Use an explicit configuration file (defaults to <repo>/.mizuchi.toml)
+mizu diff main..HEAD --config .mizuchi.toml
 
 # Generate GitHub PR Markdown report with Mermaid Blast Radius graph
 mizu diff main..HEAD --format markdown
@@ -85,6 +89,36 @@ mizu diff main..HEAD --fail-on critical
 
 ---
 
+## Configuration (`.mizuchi.toml`)
+
+Drop a `.mizuchi.toml` at your repository root (auto-detected) or pass `--config <path>`:
+
+```toml
+lang = "auto"
+fail_on = "critical"
+min_severity = "medium"
+ignore = [
+  "generated/**",
+  "migrations/**",
+]
+
+[rules]
+auth_drop = true
+public_route = true
+contract_break = true
+new_side_effect = true
+uncovered_diff = true
+deps_drift = true
+
+[auth]
+public_routes = [
+  "/api/health",
+  "/api/webhooks/*",
+]
+```
+
+---
+
 ## Architecture
 
 ```text
@@ -94,6 +128,8 @@ assets/
 src/
 ├── lib.rs                 # Crate root (#![forbid(unsafe_code)])
 ├── cli.rs                 # Shared CLI argument parser & CI exit-code gates
+├── config/
+│   └── mod.rs             # `.mizuchi.toml` config parser & glob matcher
 ├── bin/
 │   ├── mizu.rs            # Short primary CLI entrypoint (`mizu`)
 │   └── mizuchi.rs         # Full-name CLI alias (`mizuchi`)
@@ -107,10 +143,11 @@ src/
 │   ├── python.rs          # Native tree-sitter Python AST & route/symbol extractor
 │   ├── ts.rs              # Native tree-sitter TS/TSX/JS AST (Express/Fastify/NestJS/Next.js)
 │   ├── rust_lang.rs       # Native tree-sitter Rust AST (Axum/Actix/Rocket & crate graph)
-│   └── go_lang.rs         # Native tree-sitter Go AST (net/http/Gin/Echo/Fiber & pkg graph)
+│   ├── go_lang.rs         # Native tree-sitter Go AST (net/http/Gin/Echo/Fiber & pkg graph)
+│   └── java_lang.rs       # Native tree-sitter Java AST (Spring Boot / JAX-RS & pkg graph)
 ├── analysis/
 │   ├── mod.rs             # Rayon-parallel indexing, BFS Blast Radius & detectors
-│   └── deps.rs            # Dependency manifest drift detector (package.json, pyproject, requirements, Cargo.toml, go.mod)
+│   └── deps.rs            # Dependency manifest drift detector (package.json, pyproject, requirements, Cargo.toml, go.mod, pom.xml)
 └── report/
     └── mod.rs             # CLI, Markdown (+Mermaid), JSON, and SARIF 2.1.0 renderers
 ```
@@ -124,3 +161,4 @@ src/
 - [x] **v0.3:** SARIF 2.1.0 output (`--format sarif`) for GitHub Code Scanning & dependency manifest (`package.json`, `pyproject.toml`, `requirements*.txt`, `Cargo.toml`) drift detector (`DEPS-DRIFT`).
 - [x] **v0.4:** Multi-threaded parallel file parsing (`rayon`) + native Rust language adapter (`tree-sitter-rust`, Axum/Actix/Rocket, dogfooding).
 - [x] **v0.5:** Native Go (`.go`) language adapter (`net/http`, Gin, Echo, Fiber, `go.mod` drift), end-to-end CLI binary test suite, and automated cross-platform GitHub Release workflow.
+- [x] **v0.6:** Per-repo `.mizuchi.toml` configuration (glob `ignore`, rule toggles, public route allowlists) + native Java (`.java`) adapter (Spring Boot / JAX-RS + `pom.xml` drift).

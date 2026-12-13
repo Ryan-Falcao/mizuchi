@@ -3,6 +3,7 @@ use std::process::ExitCode;
 
 use crate::analysis::{self, Severity};
 use crate::ast::registry::LangRegistry;
+use crate::config::MizuConfig;
 use crate::report::{self, ReportFormat};
 
 pub const MIZU_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -17,7 +18,8 @@ fn print_help() {
            --base <ref>           Base git ref (default: HEAD~1)\n  \
            --head <ref>           Head git ref or WORKTREE (default: HEAD)\n  \
            --format <fmt>         Output format: cli | markdown | json | sarif (default: cli)\n  \
-           --lang <lang>          Language filter: auto | python | ts | rust | go (default: auto)\n  \
+           --lang <lang>          Language filter: auto | python | ts | rust | go | java (default: auto)\n  \
+           --config <path>        Path to .mizuchi.toml config file (default: <repo>/.mizuchi.toml)\n  \
            --fail-on <sev>        Exit with code 2 if findings >= severity (critical | high | medium)\n  \
            --no-color             Disable ANSI color output\n  \
            --version              Print version\n  \
@@ -56,7 +58,8 @@ pub fn run(args: &[String]) -> ExitCode {
     let mut repo_path = ".".to_string();
     let mut base_ref = "HEAD~1".to_string();
     let mut head_ref = "HEAD".to_string();
-    let mut lang_opt = "auto".to_string();
+    let mut lang_opt: Option<String> = None;
+    let mut config_path: Option<String> = None;
     let mut fmt = ReportFormat::Cli;
     let mut no_color = false;
     let mut fail_threshold: Option<Severity> = None;
@@ -92,7 +95,11 @@ pub fn run(args: &[String]) -> ExitCode {
             }
             "--lang" if i + 1 < args.len() => {
                 i += 1;
-                lang_opt = args[i].clone();
+                lang_opt = Some(args[i].clone());
+            }
+            "--config" if i + 1 < args.len() => {
+                i += 1;
+                config_path = Some(args[i].clone());
             }
             "--fail-on" if i + 1 < args.len() => {
                 i += 1;
@@ -131,12 +138,32 @@ pub fn run(args: &[String]) -> ExitCode {
         i += 1;
     }
 
-    let Some(registry) = LangRegistry::by_name(Some(&lang_opt)) else {
-        eprintln!("mizu: invalid --lang '{lang_opt}' (expected auto | python | ts | rust | go)");
+    let config = match config_path {
+        Some(p) => match MizuConfig::load_from_file(&p) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("mizu: {err}");
+                return ExitCode::from(1);
+            }
+        },
+        None => MizuConfig::load_from_repo(&repo_path),
+    };
+
+    let effective_lang = lang_opt
+        .or_else(|| config.lang.clone())
+        .unwrap_or_else(|| "auto".to_string());
+    let effective_fail = fail_threshold.or(config.fail_on);
+
+    let Some(registry) = LangRegistry::by_name(Some(&effective_lang)) else {
+        eprintln!(
+            "mizu: invalid --lang '{effective_lang}' (expected auto | python | ts | rust | go | java)"
+        );
         return ExitCode::from(1);
     };
 
-    let Some(report) = analysis::analyze_diff(&repo_path, &base_ref, &head_ref, &registry) else {
+    let Some(report) =
+        analysis::analyze_diff_with_config(&repo_path, &base_ref, &head_ref, &registry, &config)
+    else {
         eprintln!(
             "mizu: failed to analyze git diff ({base_ref}..{head_ref}) in '{repo_path}'"
         );
@@ -151,7 +178,7 @@ pub fn run(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    let failed = match fail_threshold {
+    let failed = match effective_fail {
         Some(Severity::Critical) => report.critical_count > 0,
         Some(Severity::High) => (report.critical_count + report.high_count) > 0,
         Some(Severity::Medium) => {
