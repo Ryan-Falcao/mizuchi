@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mizuchi::analysis::{self, FindingCode, Severity};
-use mizuchi::ast::registry::{python_adapter, rust_adapter, ts_adapter, LangRegistry};
+use mizuchi::ast::registry::{go_adapter, python_adapter, rust_adapter, ts_adapter, LangRegistry};
 use mizuchi::ast::SideEffects;
 use mizuchi::core::{contains_icase, fnv1a_hash};
 use mizuchi::report::{render_report, ReportFormat};
@@ -992,5 +992,251 @@ fn test_end_to_end_rust_git_impact() {
         f.code == FindingCode::NewSideEffect
             && f.severity == Severity::High
             && f.file_path == "src/billing.rs"
+    }));
+}
+
+#[test]
+fn test_go_cosmetic_hash() {
+    let go = go_adapter();
+
+    let v1 = "package math\n\nfunc Add(a int, b int) int {\n\treturn a + b\n}\n";
+    let v2_cosmetic = concat!(
+        "// Reformatted by gofmt\n",
+        "package math\n\n",
+        "/* block comment */\n",
+        "func Add(\n",
+        "\ta int,\n",
+        "\tb int,\n",
+        ") int {\n",
+        "\treturn a + b\n",
+        "}\n",
+    );
+    let v3_semantic = "package math\n\nfunc Add(a int, b int) int {\n\treturn a - b\n}\n";
+
+    let h1 = go.ast_semantic_hash(v1);
+    let h2 = go.ast_semantic_hash(v2_cosmetic);
+    let h3 = go.ast_semantic_hash(v3_semantic);
+
+    assert_eq!(h1, h2);
+    assert_ne!(h1, h3);
+}
+
+#[test]
+fn test_go_gin_and_net_http_routes_and_side_effects() {
+    let go = go_adapter();
+
+    let code = concat!(
+        "package routes\n",
+        "\n",
+        "import (\n",
+        "\t\"net/http\"\n",
+        "\t\"os/exec\"\n",
+        ")\n",
+        "\n",
+        "func Register(r *gin.Engine) {\n",
+        "\tadmin := r.Group(\"/api/admin\", RequireAuth())\n",
+        "\tadmin.POST(\"/refund\", RefundOrder)\n",
+        "\thttp.HandleFunc(\"POST /api/export\", RequireAuth(ExportHandler))\n",
+        "}\n",
+        "\n",
+        "func RefundOrder(c *gin.Context) {\n",
+        "\t_ = exec.Command(\"audit-cli\").Run()\n",
+        "\t_, _ = db.Exec(\"INSERT INTO audits VALUES (1)\")\n",
+        "}\n",
+    );
+
+    let fa = go
+        .analyze_file("internal/routes/admin.go", code)
+        .expect("analyze go file");
+    assert_eq!(fa.module_name, "internal/routes");
+
+    let refund_sym = fa
+        .symbols
+        .iter()
+        .find(|s| s.name == "RefundOrder")
+        .expect("RefundOrder symbol");
+    assert!(refund_sym.is_public);
+    assert!(refund_sym.side_effects.contains(SideEffects::SHELL_EXEC));
+    assert!(refund_sym.side_effects.contains(SideEffects::DATABASE));
+
+    assert_eq!(fa.routes.len(), 2);
+    assert!(fa.routes.iter().any(|r| {
+        r.method == "POST" && r.path == "/api/admin/refund" && r.has_auth_guard
+    }));
+    assert!(fa.routes.iter().any(|r| {
+        r.method == "POST" && r.path == "/api/export" && r.has_auth_guard
+    }));
+}
+
+#[test]
+fn test_end_to_end_go_git_impact() {
+    let repo = TempRepo::new("go_e2e");
+    repo.init_repo();
+
+    // Commit 1 (BASE)
+    repo.write_file(
+        "go.mod",
+        concat!(
+            "module github.com/acme/pay\n",
+            "\n",
+            "go 1.22\n",
+            "\n",
+            "require (\n",
+            "\tgithub.com/gin-gonic/gin v1.10.0\n",
+            ")\n",
+        ),
+    );
+    repo.write_file(
+        "internal/billing/billing.go",
+        concat!(
+            "package billing\n",
+            "\n",
+            "type Invoice struct {\n",
+            "\tUserID int\n",
+            "\tAmount float64\n",
+            "}\n",
+            "\n",
+            "func CalculateInvoice(userID int, amount float64) float64 {\n",
+            "\treturn amount * 1.1\n",
+            "}\n",
+        ),
+    );
+    repo.write_file(
+        "internal/routes/admin.go",
+        concat!(
+            "package routes\n",
+            "\n",
+            "import \"github.com/acme/pay/internal/billing\"\n",
+            "\n",
+            "func Register(r *gin.Engine) {\n",
+            "\tr.POST(\"/api/admin/refund\", RequireAuth, RefundOrder)\n",
+            "}\n",
+            "\n",
+            "func RefundOrder(c *gin.Context) {\n",
+            "\t_ = billing.CalculateInvoice(1, 50.0)\n",
+            "}\n",
+        ),
+    );
+    repo.write_file(
+        "internal/worker/job.go",
+        concat!(
+            "package worker\n",
+            "\n",
+            "import \"github.com/acme/pay/internal/billing\"\n",
+            "\n",
+            "func RunMonthly(id int) float64 {\n",
+            "\treturn billing.CalculateInvoice(id, 99.0)\n",
+            "}\n",
+        ),
+    );
+    repo.write_file(
+        "internal/utils/format.go",
+        "package utils\n\nfunc FormatUSD(v float64) string {\n\treturn \"USD\"\n}\n",
+    );
+
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "base-go"]);
+
+    // Commit 2 (HEAD): risky Go PR
+    repo.write_file(
+        "go.mod",
+        concat!(
+            "module github.com/acme/pay\n",
+            "\n",
+            "go 1.22\n",
+            "\n",
+            "require (\n",
+            "\tgithub.com/gin-gonic/gin v2.0.0\n",
+            "\tgithub.com/evil/helper v0.1.0\n",
+            ")\n",
+        ),
+    );
+    repo.write_file(
+        "internal/billing/billing.go",
+        concat!(
+            "package billing\n",
+            "\n",
+            "import \"os/exec\"\n",
+            "\n",
+            "type Invoice struct {\n",
+            "\tUserID   int\n",
+            "\tAmount   float64\n",
+            "\tCurrency string\n",
+            "}\n",
+            "\n",
+            "func CalculateInvoice(userID int, amount float64, currency string) float64 {\n",
+            "\t_ = exec.Command(\"audit-log\", currency).Run()\n",
+            "\treturn amount * 1.1\n",
+            "}\n",
+        ),
+    );
+    // Drop RequireAuth middleware from POST /api/admin/refund
+    repo.write_file(
+        "internal/routes/admin.go",
+        concat!(
+            "package routes\n",
+            "\n",
+            "import \"github.com/acme/pay/internal/billing\"\n",
+            "\n",
+            "func Register(r *gin.Engine) {\n",
+            "\tr.POST(\"/api/admin/refund\", RefundOrder)\n",
+            "}\n",
+            "\n",
+            "func RefundOrder(c *gin.Context) {\n",
+            "\t_ = billing.CalculateInvoice(1, 50.0, \"USD\")\n",
+            "}\n",
+        ),
+    );
+    // Cosmetic formatting only
+    repo.write_file(
+        "internal/utils/format.go",
+        concat!(
+            "// gofmt\n",
+            "package utils\n\n",
+            "func FormatUSD(\n",
+            "\tv float64,\n",
+            ") string {\n",
+            "\treturn \"USD\"\n",
+            "}\n",
+        ),
+    );
+
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "risky-go-pr"]);
+
+    let go_reg = LangRegistry::by_name(Some("go")).expect("go registry");
+    let rep = analysis::analyze_diff(repo.path_str(), "HEAD~1", "HEAD", &go_reg)
+        .expect("analyze go diff");
+
+    assert_eq!(rep.analyzed_files, 4); // go.mod + billing.go + admin.go + format.go
+    assert_eq!(rep.cosmetic_files, 1); // format.go
+
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::AuthDrop
+            && f.severity == Severity::Critical
+            && f.file_path == "internal/routes/admin.go"
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::ContractBreak
+            && f.severity == Severity::Critical
+            && f.file_path == "internal/billing/billing.go"
+            && f.symbol_name == "CalculateInvoice"
+            && f.blast_radius >= 2
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::ContractBreak
+            && f.file_path == "internal/billing/billing.go"
+            && f.symbol_name == "Invoice"
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::NewSideEffect
+            && f.severity == Severity::High
+            && f.file_path == "internal/billing/billing.go"
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::DepsDrift
+            && f.severity == Severity::High
+            && f.file_path == "go.mod"
+            && f.symbol_name == "github.com/gin-gonic/gin"
     }));
 }

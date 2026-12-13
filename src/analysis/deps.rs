@@ -9,6 +9,7 @@ pub enum ManifestKind {
     PyprojectToml,
     RequirementsTxt,
     CargoToml,
+    GoMod,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +76,9 @@ pub fn classify_manifest(path: &str) -> Option<ManifestKind> {
     if base == "Cargo.toml" {
         return Some(ManifestKind::CargoToml);
     }
+    if base == "go.mod" {
+        return Some(ManifestKind::GoMod);
+    }
     if base.ends_with(".txt")
         && (base == "requirements.txt"
             || base.starts_with("requirements-")
@@ -96,6 +100,7 @@ pub fn manifest_matches_lang_filter(kind: ManifestKind, lang_filter: &str) -> bo
         ),
         "ts" | "typescript" | "js" | "javascript" => matches!(kind, ManifestKind::PackageJson),
         "rust" | "rs" => matches!(kind, ManifestKind::CargoToml),
+        "go" | "golang" => matches!(kind, ManifestKind::GoMod),
         _ => true,
     }
 }
@@ -643,12 +648,111 @@ fn parse_requirements_txt(src: &str) -> ManifestSnapshot {
     snap
 }
 
+fn parse_go_mod(src: &str) -> ManifestSnapshot {
+    let mut snap = ManifestSnapshot::default();
+    let mut in_require = false;
+    let mut in_replace = false;
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx as u32 + 1;
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line == ")" {
+            in_require = false;
+            in_replace = false;
+            continue;
+        }
+        if line.starts_with("require (") || line == "require(" {
+            in_require = true;
+            continue;
+        }
+        if line.starts_with("replace (") || line == "replace(" {
+            in_replace = true;
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("require ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let name = parts[0].to_string();
+                let spec = parts[1].to_string();
+                snap.deps.insert(
+                    format!("require:{name}"),
+                    DepEntry {
+                        name,
+                        spec,
+                        section: "require".to_string(),
+                        line: line_no,
+                    },
+                );
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("replace ") {
+            if let Some((lhs, rhs)) = rest.split_once("=>") {
+                let name = lhs.split_whitespace().next().unwrap_or("").to_string();
+                let target = rhs.trim().to_string();
+                if !name.is_empty() && !target.is_empty() {
+                    snap.deps.insert(
+                        format!("replace:{name}"),
+                        DepEntry {
+                            name,
+                            spec: format!("=> {target}"),
+                            section: "replace".to_string(),
+                            line: line_no,
+                        },
+                    );
+                }
+            }
+            continue;
+        }
+
+        if in_require {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 2 {
+                let name = parts[0].to_string();
+                let spec = parts[1].to_string();
+                snap.deps.insert(
+                    format!("require:{name}"),
+                    DepEntry {
+                        name,
+                        spec,
+                        section: "require".to_string(),
+                        line: line_no,
+                    },
+                );
+            }
+        } else if in_replace {
+            if let Some((lhs, rhs)) = line.split_once("=>") {
+                let name = lhs.split_whitespace().next().unwrap_or("").to_string();
+                let target = rhs.trim().to_string();
+                if !name.is_empty() && !target.is_empty() {
+                    snap.deps.insert(
+                        format!("replace:{name}"),
+                        DepEntry {
+                            name,
+                            spec: format!("=> {target}"),
+                            section: "replace".to_string(),
+                            line: line_no,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    snap
+}
+
 fn parse_manifest(kind: ManifestKind, src: &str) -> ManifestSnapshot {
     match kind {
         ManifestKind::PackageJson => parse_package_json(src),
         ManifestKind::CargoToml => parse_cargo_toml(src),
         ManifestKind::PyprojectToml => parse_pyproject_toml(src),
         ManifestKind::RequirementsTxt => parse_requirements_txt(src),
+        ManifestKind::GoMod => parse_go_mod(src),
     }
 }
 

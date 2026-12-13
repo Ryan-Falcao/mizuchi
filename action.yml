@@ -15,7 +15,7 @@ inputs:
     required: false
     default: "none"
   lang:
-    description: "Language filter (auto | python | ts | rust)"
+    description: "Language filter (auto | python | ts | rust | go)"
     required: false
     default: "auto"
   sarif-file:

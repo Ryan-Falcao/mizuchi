@@ -1,3 +1,4 @@
+use crate::ast::go_lang::GoAdapter;
 use crate::ast::python::PythonAdapter;
 use crate::ast::rust_lang::RustAdapter;
 use crate::ast::ts::TsAdapter;
@@ -6,19 +7,22 @@ use crate::ast::LangAdapter;
 static PYTHON_ADAPTER: PythonAdapter = PythonAdapter;
 static TS_ADAPTER: TsAdapter = TsAdapter;
 static RUST_ADAPTER: RustAdapter = RustAdapter;
+static GO_ADAPTER: GoAdapter = GoAdapter;
 
 pub struct LangRegistry {
     filter_name: &'static str,
     adapters: &'static [&'static dyn LangAdapter],
 }
 
-static ALL_ADAPTERS: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER, &TS_ADAPTER, &RUST_ADAPTER];
+static ALL_ADAPTERS: &[&dyn LangAdapter] =
+    &[&PYTHON_ADAPTER, &TS_ADAPTER, &RUST_ADAPTER, &GO_ADAPTER];
 static PYTHON_ONLY: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER];
 static TS_ONLY: &[&dyn LangAdapter] = &[&TS_ADAPTER];
 static RUST_ONLY: &[&dyn LangAdapter] = &[&RUST_ADAPTER];
+static GO_ONLY: &[&dyn LangAdapter] = &[&GO_ADAPTER];
 
 impl LangRegistry {
-    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS, Rust).
+    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS, Rust, Go).
     pub fn default_registry() -> Self {
         Self {
             filter_name: "auto",
@@ -26,7 +30,7 @@ impl LangRegistry {
         }
     }
 
-    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`, `"rust"`, `"rs"`).
+    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`, `"rust"`, `"rs"`, `"go"`, `"golang"`).
     pub fn by_name(lang_name: Option<&str>) -> Option<Self> {
         match lang_name {
             None | Some("auto") | Some("all") => Some(Self::default_registry()),
@@ -41,6 +45,10 @@ impl LangRegistry {
             Some("rust") | Some("rs") => Some(Self {
                 filter_name: "rust",
                 adapters: RUST_ONLY,
+            }),
+            Some("go") | Some("golang") => Some(Self {
+                filter_name: "go",
+                adapters: GO_ONLY,
             }),
             _ => None,
         }
@@ -77,4 +85,8 @@ pub fn ts_adapter() -> &'static dyn LangAdapter {
 
 pub fn rust_adapter() -> &'static dyn LangAdapter {
     &RUST_ADAPTER
+}
+
+pub fn go_adapter() -> &'static dyn LangAdapter {
+    &GO_ADAPTER
 }

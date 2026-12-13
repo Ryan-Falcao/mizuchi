@@ -1,3 +1,4 @@
+pub mod go_lang;
 pub mod python;
 pub mod registry;
 pub mod rust_lang;
