@@ -95,6 +95,7 @@ pub fn manifest_matches_lang_filter(kind: ManifestKind, lang_filter: &str) -> bo
             ManifestKind::PyprojectToml | ManifestKind::RequirementsTxt
         ),
         "ts" | "typescript" | "js" | "javascript" => matches!(kind, ManifestKind::PackageJson),
+        "rust" | "rs" => matches!(kind, ManifestKind::CargoToml),
         _ => true,
     }
 }

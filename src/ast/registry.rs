@@ -1,21 +1,24 @@
 use crate::ast::python::PythonAdapter;
+use crate::ast::rust_lang::RustAdapter;
 use crate::ast::ts::TsAdapter;
 use crate::ast::LangAdapter;
 
 static PYTHON_ADAPTER: PythonAdapter = PythonAdapter;
 static TS_ADAPTER: TsAdapter = TsAdapter;
+static RUST_ADAPTER: RustAdapter = RustAdapter;
 
 pub struct LangRegistry {
     filter_name: &'static str,
     adapters: &'static [&'static dyn LangAdapter],
 }
 
-static ALL_ADAPTERS: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER, &TS_ADAPTER];
+static ALL_ADAPTERS: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER, &TS_ADAPTER, &RUST_ADAPTER];
 static PYTHON_ONLY: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER];
 static TS_ONLY: &[&dyn LangAdapter] = &[&TS_ADAPTER];
+static RUST_ONLY: &[&dyn LangAdapter] = &[&RUST_ADAPTER];
 
 impl LangRegistry {
-    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS).
+    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS, Rust).
     pub fn default_registry() -> Self {
         Self {
             filter_name: "auto",
@@ -23,7 +26,7 @@ impl LangRegistry {
         }
     }
 
-    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`).
+    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`, `"rust"`, `"rs"`).
     pub fn by_name(lang_name: Option<&str>) -> Option<Self> {
         match lang_name {
             None | Some("auto") | Some("all") => Some(Self::default_registry()),
@@ -34,6 +37,10 @@ impl LangRegistry {
             Some("ts") | Some("typescript") | Some("js") | Some("javascript") => Some(Self {
                 filter_name: "ts",
                 adapters: TS_ONLY,
+            }),
+            Some("rust") | Some("rs") => Some(Self {
+                filter_name: "rust",
+                adapters: RUST_ONLY,
             }),
             _ => None,
         }
@@ -66,4 +73,8 @@ pub fn python_adapter() -> &'static dyn LangAdapter {
 
 pub fn ts_adapter() -> &'static dyn LangAdapter {
     &TS_ADAPTER
+}
+
+pub fn rust_adapter() -> &'static dyn LangAdapter {
+    &RUST_ADAPTER
 }

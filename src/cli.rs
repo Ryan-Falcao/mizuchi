@@ -17,7 +17,7 @@ fn print_help() {
            --base <ref>           Base git ref (default: HEAD~1)\n  \
            --head <ref>           Head git ref or WORKTREE (default: HEAD)\n  \
            --format <fmt>         Output format: cli | markdown | json | sarif (default: cli)\n  \
-           --lang <lang>          Language filter: auto | python | ts (default: auto)\n  \
+           --lang <lang>          Language filter: auto | python | ts | rust (default: auto)\n  \
            --fail-on <sev>        Exit with code 2 if findings >= severity (critical | high | medium)\n  \
            --no-color             Disable ANSI color output\n  \
            --version              Print version\n  \
@@ -132,7 +132,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
 
     let Some(registry) = LangRegistry::by_name(Some(&lang_opt)) else {
-        eprintln!("mizu: invalid --lang '{lang_opt}' (expected auto | python | ts)");
+        eprintln!("mizu: invalid --lang '{lang_opt}' (expected auto | python | ts | rust)");
         return ExitCode::from(1);
     };
 

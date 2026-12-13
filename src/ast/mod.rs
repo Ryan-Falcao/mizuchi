@@ -1,5 +1,6 @@
 pub mod python;
 pub mod registry;
+pub mod rust_lang;
 pub mod ts;
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};

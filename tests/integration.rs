@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use mizuchi::analysis::{self, FindingCode, Severity};
-use mizuchi::ast::registry::{python_adapter, ts_adapter, LangRegistry};
+use mizuchi::ast::registry::{python_adapter, rust_adapter, ts_adapter, LangRegistry};
 use mizuchi::ast::SideEffects;
 use mizuchi::core::{contains_icase, fnv1a_hash};
 use mizuchi::report::{render_report, ReportFormat};
@@ -787,4 +787,210 @@ fn test_deps_drift_and_sarif_end_to_end() {
     assert!(sarif.contains("\"level\": \"error\""));
     assert!(sarif.contains("\"uri\": \"package.json\""));
     assert!(sarif.contains("\"startLine\":"));
+}
+
+#[test]
+fn test_rust_cosmetic_hash() {
+    let rs = rust_adapter();
+
+    let v1 = "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n";
+    let v2_cosmetic = concat!(
+        "// Reformatted by rustfmt\n",
+        "pub fn add(\n",
+        "    a: i32,\n",
+        "    b: i32,\n",
+        ") -> i32 {\n",
+        "    /* block comment */\n",
+        "    a + b\n",
+        "}\n",
+    );
+    let v3_semantic = "pub fn add(a: i32, b: i32) -> i32 {\n    a - b\n}\n";
+
+    let h1 = rs.ast_semantic_hash(v1);
+    let h2 = rs.ast_semantic_hash(v2_cosmetic);
+    let h3 = rs.ast_semantic_hash(v3_semantic);
+
+    assert_eq!(h1, h2);
+    assert_ne!(h1, h3);
+}
+
+#[test]
+fn test_rust_axum_actix_routes_and_side_effects() {
+    let rs = rust_adapter();
+
+    let code = concat!(
+        "use std::process::Command;\n",
+        "use axum::{Router, routing::{get, post}};\n",
+        "\n",
+        "#[post(\"/api/admin/refund\")]\n",
+        "pub async fn actix_refund(user: AuthUser, id: u64) -> bool {\n",
+        "    let _ = Command::new(\"audit-cli\").status();\n",
+        "    let _ = sqlx::query!(\"SELECT 1\");\n",
+        "    true\n",
+        "}\n",
+        "\n",
+        "pub async fn axum_create_order(claims: JwtClaims) -> &'static str {\n",
+        "    \"created\"\n",
+        "}\n",
+        "\n",
+        "pub fn build_router() -> Router {\n",
+        "    Router::new()\n",
+        "        .route(\"/api/orders\", post(axum_create_order))\n",
+        "        .route(\"/api/health\", get(health_check))\n",
+        "        .layer(require_auth_layer())\n",
+        "}\n",
+        "\n",
+        "async fn health_check() -> &'static str { \"ok\" }\n",
+    );
+
+    let fa = rs
+        .analyze_file("src/routes/admin.rs", code)
+        .expect("analyze rust file");
+    assert_eq!(fa.module_name, "crate::routes::admin");
+
+    let refund_sym = fa
+        .symbols
+        .iter()
+        .find(|s| s.name == "actix_refund")
+        .expect("actix_refund symbol");
+    assert!(refund_sym.is_async);
+    assert!(refund_sym.is_public);
+    assert!(refund_sym.side_effects.contains(SideEffects::SHELL_EXEC));
+    assert!(refund_sym.side_effects.contains(SideEffects::DATABASE));
+
+    assert_eq!(fa.routes.len(), 3);
+    assert!(fa.routes.iter().any(|r| {
+        r.method == "POST" && r.path == "/api/admin/refund" && r.has_auth_guard
+    }));
+    assert!(fa.routes.iter().any(|r| {
+        r.method == "POST" && r.path == "/api/orders" && r.has_auth_guard
+    }));
+    assert!(fa.routes.iter().any(|r| {
+        r.method == "GET" && r.path == "/api/health" && r.has_auth_guard
+    }));
+}
+
+#[test]
+fn test_end_to_end_rust_git_impact() {
+    let repo = TempRepo::new("rust_e2e");
+    repo.init_repo();
+
+    // Commit 1 (BASE)
+    repo.write_file(
+        "src/billing.rs",
+        concat!(
+            "pub struct Invoice {\n",
+            "    pub user_id: u64,\n",
+            "    pub amount: f64,\n",
+            "}\n",
+            "\n",
+            "pub fn calculate_invoice(user_id: u64, amount: f64) -> f64 {\n",
+            "    amount * 1.1\n",
+            "}\n",
+        ),
+    );
+    repo.write_file(
+        "src/routes.rs",
+        concat!(
+            "use crate::billing::calculate_invoice;\n",
+            "\n",
+            "#[post(\"/api/admin/refund\")]\n",
+            "pub async fn refund_order(user: AuthUser, user_id: u64) -> f64 {\n",
+            "    calculate_invoice(user_id, 50.0)\n",
+            "}\n",
+        ),
+    );
+    repo.write_file(
+        "src/worker.rs",
+        concat!(
+            "use crate::billing::calculate_invoice;\n",
+            "\n",
+            "pub fn run_job(user_id: u64) -> f64 {\n",
+            "    calculate_invoice(user_id, 99.0)\n",
+            "}\n",
+        ),
+    );
+    repo.write_file(
+        "src/utils.rs",
+        "pub fn format_usd(v: f64) -> String {\n    format!(\"${v:.2}\")\n}\n",
+    );
+
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "base-rust"]);
+
+    // Commit 2 (HEAD): risky Rust PR
+    repo.write_file(
+        "src/billing.rs",
+        concat!(
+            "use std::process::Command;\n",
+            "\n",
+            "pub struct Invoice {\n",
+            "    pub user_id: u64,\n",
+            "    pub amount: f64,\n",
+            "    pub currency: String,\n",
+            "}\n",
+            "\n",
+            "pub async fn calculate_invoice(user_id: u64, amount: f64, currency: &str) -> f64 {\n",
+            "    let _ = Command::new(\"audit-log\").arg(currency).status();\n",
+            "    amount * 1.1\n",
+            "}\n",
+        ),
+    );
+    // Drop AuthUser extractor from refund_order
+    repo.write_file(
+        "src/routes.rs",
+        concat!(
+            "use crate::billing::calculate_invoice;\n",
+            "\n",
+            "#[post(\"/api/admin/refund\")]\n",
+            "pub async fn refund_order(user_id: u64) -> f64 {\n",
+            "    calculate_invoice(user_id, 50.0, \"USD\").await\n",
+            "}\n",
+        ),
+    );
+    // Cosmetic formatting only in utils.rs
+    repo.write_file(
+        "src/utils.rs",
+        concat!(
+            "// rustfmt applied\n",
+            "pub fn format_usd(\n",
+            "    v: f64,\n",
+            ") -> String {\n",
+            "    format!(\"${v:.2}\")\n",
+            "}\n",
+        ),
+    );
+
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "risky-rust-pr"]);
+
+    let rs_reg = LangRegistry::by_name(Some("rust")).expect("rust registry");
+    let rep = analysis::analyze_diff(repo.path_str(), "HEAD~1", "HEAD", &rs_reg)
+        .expect("analyze rust diff");
+
+    assert_eq!(rep.analyzed_files, 3);
+    assert_eq!(rep.cosmetic_files, 1); // src/utils.rs
+
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::AuthDrop
+            && f.severity == Severity::Critical
+            && f.file_path == "src/routes.rs"
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::ContractBreak
+            && f.severity == Severity::Critical
+            && f.file_path == "src/billing.rs"
+            && f.symbol_name == "calculate_invoice"
+            && f.blast_radius >= 2
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::ContractBreak
+            && f.file_path == "src/billing.rs"
+            && f.symbol_name == "Invoice"
+    }));
+    assert!(rep.findings.iter().any(|f| {
+        f.code == FindingCode::NewSideEffect
+            && f.severity == Severity::High
+            && f.file_path == "src/billing.rs"
+    }));
 }

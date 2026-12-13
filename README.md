@@ -24,16 +24,17 @@ AI coding agents generate Pull Requests up to 3x faster than human engineers can
 
 ---
 
-## Features (v0.3 — Python + TypeScript / JavaScript + SARIF 2.1 + Supply-Chain Drift)
+## Features (v0.4 — Python + TypeScript/JS + Rust + Rayon Parallelism + SARIF 2.1)
 
-- **Polyglot Multi-Language Engine:** Automatically analyzes Python (`.py`) and TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts`).
-- **Zero-Noise Cosmetic Filtering:** Computes normalized semantic AST hashes (ignoring comments, blank lines, Prettier/Ruff/Black formatting, semicolons, trailing commas, and quote style churn) so reviewers can skip cosmetic files safely.
-- **Dependency Graph & Blast Radius:** Indexes repository imports/re-exports (including Python relative imports, TS/JS relative imports, `.js` ESM specifiers, `index.ts` barrel re-exports, and `@/` path aliases) and computes transitive blast radius via BFS.
+- **Polyglot Multi-Language Engine:** Automatically analyzes **Python** (`.py`), **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), and **Rust** (`.rs`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts|rust`).
+- **Multi-Core Parallelism (`rayon`):** Repository file indexing, AST parsing, reverse dependency graph construction, and diff parsing all execute in parallel across CPU cores with 100% deterministic output ordering.
+- **Zero-Noise Cosmetic Filtering:** Computes normalized semantic AST hashes (ignoring comments, blank lines, Prettier/Ruff/Black/`rustfmt` formatting, semicolons, trailing commas, and quote style churn) so reviewers can skip cosmetic files safely.
+- **Dependency Graph & Blast Radius:** Indexes repository imports/re-exports (Python relative imports, TS/JS relative imports, `.js` ESM specifiers, `index.ts` barrel re-exports, `@/` path aliases, and Rust `use crate::`/`super::`/`self::`/`mod`) and computes transitive blast radius via BFS.
 - **Deterministic Risk Detectors:**
-  - `AUTH-DROP` (**CRITICAL**): Detects removed auth guards across FastAPI/Flask (`@login_required`, `Depends(...)`), Express/Fastify (`router.use(auth)`, middleware args, `preHandler` hooks), NestJS (`@UseGuards(...)`, `@Public()` override), and Next.js App Router / Pages API (`getServerSession()`, `withAuth(...)`).
+  - `AUTH-DROP` (**CRITICAL**): Detects removed auth guards across FastAPI/Flask (`@login_required`, `Depends(...)`), Express/Fastify (`router.use(auth)`, middleware args, `preHandler` hooks), NestJS (`@UseGuards(...)`, `@Public()` override), Next.js App Router / Pages API (`getServerSession()`, `withAuth(...)`), and Rust Axum/Actix/Rocket (`.layer(...)`, `#[protect]`, `AuthUser`/`Claims` extractors).
   - `PUBLIC-ROUTE` (**HIGH**): Flags newly introduced mutating/sensitive HTTP routes without auth guards.
-  - `CONTRACT-BREAK` (**CRITICAL / HIGH**): Detects removed public functions/classes/methods, parameter signature changes, return type shifts, TS `export interface`/`type` edits, and sync ↔ async flips — escalated to `CRITICAL` when downstream callers exist.
-  - `NEW-SIDE-EFFECT` (**HIGH / MEDIUM**): Flags functions introducing new `SHELL/EXEC` (`subprocess`, `child_process`, `eval`), `DATABASE` (`cursor.execute`, `prisma.*`, `db.query`), `NETWORK` (`requests`, `fetch`, `axios`), `FILESYSTEM` (`open`, `fs.*`), or `ENV` (`os.environ`, `process.env`) side effects.
+  - `CONTRACT-BREAK` (**CRITICAL / HIGH**): Detects removed public functions/classes/methods, parameter signature changes, return type shifts, TS `export interface`/`type` and Rust `pub struct`/`enum`/`trait`/`type` edits, and sync ↔ async flips — escalated to `CRITICAL` when downstream callers exist.
+  - `NEW-SIDE-EFFECT` (**HIGH / MEDIUM**): Flags functions introducing new `SHELL/EXEC` (`subprocess`, `child_process`, `Command::new`, `eval`), `DATABASE` (`cursor.execute`, `prisma.*`, `sqlx::*`, `db.query`), `NETWORK` (`requests`, `fetch`, `axios`, `reqwest::*`), `FILESYSTEM` (`open`, `fs.*`, `std::fs::*`), or `ENV` (`os.environ`, `process.env`, `std::env::var`) side effects.
   - `UNCOVERED-DIFF` (**MEDIUM**): Flags high-impact modified modules when no test files were updated in the diff.
   - `DEPS-DRIFT` (**CRITICAL / HIGH / MEDIUM**): Detects dependency manifest drift across `package.json`, `pyproject.toml`, `requirements*.txt`, and `Cargo.toml` — flagging added/removed/major-bumped packages, unpinned/URL specs (`*`, `latest`, `git+`), custom Python index URLs (`--extra-index-url`), and suspicious npm lifecycle scripts (`preinstall`/`postinstall`).
 - **Multiple Renderers:** ANSI CLI output, GitHub PR Markdown (including auto-generated **Mermaid Blast Radius graph**), machine-readable JSON, and **SARIF 2.1.0** for GitHub Code Scanning.
@@ -66,8 +67,8 @@ mizu diff main..HEAD
 # Analyze uncommitted local changes against HEAD
 mizu diff --base HEAD --head WORKTREE
 
-# Scope to a single language (auto | python | ts)
-mizu diff main..HEAD --lang ts
+# Scope to a single language (auto | python | ts | rust)
+mizu diff main..HEAD --lang rust
 
 # Generate GitHub PR Markdown report with Mermaid Blast Radius graph
 mizu diff main..HEAD --format markdown
@@ -104,9 +105,10 @@ src/
 │   ├── mod.rs             # `LangAdapter` trait, `SideEffects` bitmask & AST data models
 │   ├── registry.rs        # Multi-language adapter registry & dispatch
 │   ├── python.rs          # Native tree-sitter Python AST & route/symbol extractor
-│   └── ts.rs              # Native tree-sitter TS/TSX/JS AST (Express/Fastify/NestJS/Next.js)
+│   ├── ts.rs              # Native tree-sitter TS/TSX/JS AST (Express/Fastify/NestJS/Next.js)
+│   └── rust_lang.rs       # Native tree-sitter Rust AST (Axum/Actix/Rocket & crate graph)
 ├── analysis/
-│   ├── mod.rs             # Reverse dependency graph, BFS Blast Radius & detectors
+│   ├── mod.rs             # Rayon-parallel indexing, BFS Blast Radius & detectors
 │   └── deps.rs            # Dependency manifest drift detector (package.json, pyproject, requirements, Cargo.toml)
 └── report/
     └── mod.rs             # CLI, Markdown (+Mermaid), JSON, and SARIF 2.1.0 renderers
@@ -119,4 +121,5 @@ src/
 - [x] **v0.1:** Core engine, Python AST analyzer, Blast Radius BFS, 5 deterministic detectors, CLI/Markdown/JSON renderers, CI + GitHub Action.
 - [x] **v0.2:** TypeScript / JavaScript adapter (`tree-sitter-typescript` + `tsx` for Express/Fastify/NestJS/Next.js), multi-language `LangRegistry`, Mizuchi (`mizu`) identity, and full migration to safe Rust (`#![forbid(unsafe_code)]`).
 - [x] **v0.3:** SARIF 2.1.0 output (`--format sarif`) for GitHub Code Scanning & dependency manifest (`package.json`, `pyproject.toml`, `requirements*.txt`, `Cargo.toml`) drift detector (`DEPS-DRIFT`).
-- [ ] **v0.4:** Multi-threaded parallel file parsing (`rayon`) for 10,000+ file monorepos.
+- [x] **v0.4:** Multi-threaded parallel file parsing (`rayon`) + native Rust language adapter (`tree-sitter-rust`, Axum/Actix/Rocket, dogfooding).
+- [ ] **v0.5:** Go (`.go`) language adapter (`net/http`, Gin, Echo, Fiber) & automated cross-platform GitHub Release binaries.

@@ -4,6 +4,8 @@ use std::cmp::Ordering;
 use std::collections::VecDeque;
 use std::time::Instant;
 
+use rayon::prelude::*;
+
 use crate::ast::registry::LangRegistry;
 use crate::ast::{FileAnalysis, LangAdapter, RouteInfo, SideEffects, SymbolInfo};
 use crate::core::contains_icase;
@@ -196,92 +198,114 @@ pub fn analyze_diff(
     let n_nodes = repo_files.len();
     out.repo_indexed_files = n_nodes;
 
-    let mut indexed: Vec<FileAnalysis> = Vec::with_capacity(n_nodes);
-    let mut node_adapters: Vec<Option<&'static dyn LangAdapter>> = Vec::with_capacity(n_nodes);
+    // Parallel repository file indexing & AST parsing via Rayon (preserves deterministic order)
+    let indexed_pairs: Vec<(Option<&'static dyn LangAdapter>, FileAnalysis)> = repo_files
+        .par_iter()
+        .map(|path| {
+            let adapter = registry.adapter_for_path(path);
+            let analysis = adapter
+                .and_then(|ad| {
+                    if let Some(blob) = git::read_blob(repo_str, Some(head_str), path) {
+                        ad.analyze_file(path, &blob)
+                    } else if let Some(blob) = git::read_blob(repo_str, Some(base_str), path) {
+                        // Deleted file: populate base analysis so module_name is known
+                        ad.analyze_file(path, &blob)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| FileAnalysis {
+                    path: path.clone(),
+                    ..Default::default()
+                });
+            (adapter, analysis)
+        })
+        .collect();
 
-    for path in &repo_files {
-        let adapter = registry.adapter_for_path(path);
-        node_adapters.push(adapter);
-        let analysis = adapter
-            .and_then(|ad| {
-                if let Some(blob) = git::read_blob(repo_str, Some(head_str), path) {
-                    ad.analyze_file(path, &blob)
-                } else if let Some(blob) = git::read_blob(repo_str, Some(base_str), path) {
-                    // Deleted file: populate base analysis so module_name is known
-                    ad.analyze_file(path, &blob)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| FileAnalysis {
-                path: path.clone(),
-                ..Default::default()
-            });
-        indexed.push(analysis);
-    }
+    let (node_adapters, indexed): (Vec<Option<&'static dyn LangAdapter>>, Vec<FileAnalysis>) =
+        indexed_pairs.into_iter().unzip();
 
-    // Build reverse adjacency list: rev_adj[target] = list of files importing target
-    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
-    for importer in 0..n_nodes {
-        let Some(imp_ad) = node_adapters[importer] else {
-            continue;
-        };
-        let fa = &indexed[importer];
-        for imp in &fa.imports {
-            for target in 0..n_nodes {
-                if target == importer {
-                    continue;
-                }
-                let same_lang = node_adapters[target]
-                    .map(|ad| ad.name() == imp_ad.name())
-                    .unwrap_or(false);
-                if !same_lang || indexed[target].module_name.is_empty() {
-                    continue;
-                }
-                if imp_ad.import_matches_module(
-                    &fa.path,
-                    &fa.module_name,
-                    imp,
-                    &indexed[target].path,
-                    &indexed[target].module_name,
-                ) && !rev_adj[target].contains(&importer)
-                {
-                    rev_adj[target].push(importer);
+    // Build reverse adjacency list in parallel: compute outgoing targets per importer, then transpose deterministically
+    let outgoing_targets: Vec<Vec<usize>> = (0..n_nodes)
+        .into_par_iter()
+        .map(|importer| {
+            let Some(imp_ad) = node_adapters[importer] else {
+                return Vec::new();
+            };
+            let fa = &indexed[importer];
+            let mut targets = Vec::new();
+            for imp in &fa.imports {
+                for target in 0..n_nodes {
+                    if target == importer {
+                        continue;
+                    }
+                    let same_lang = node_adapters[target]
+                        .map(|ad| ad.name() == imp_ad.name())
+                        .unwrap_or(false);
+                    if !same_lang || indexed[target].module_name.is_empty() {
+                        continue;
+                    }
+                    if imp_ad.import_matches_module(
+                        &fa.path,
+                        &fa.module_name,
+                        imp,
+                        &indexed[target].path,
+                        &indexed[target].module_name,
+                    ) && !targets.contains(&target)
+                    {
+                        targets.push(target);
+                    }
                 }
             }
+            targets
+        })
+        .collect();
+
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for (importer, targets) in outgoing_targets.into_iter().enumerate() {
+        for target in targets {
+            rev_adj[target].push(importer);
         }
     }
 
-    let mut visited = vec![false; n_nodes];
-    let mut queue = VecDeque::with_capacity(n_nodes);
+    // Parallel pre-parsing of base/head blobs for all changed files
+    enum PreparsedChange {
+        Code(Box<(Option<FileAnalysis>, Option<FileAnalysis>)>),
+        Manifest {
+            is_cosmetic: bool,
+            findings: Vec<Finding>,
+        },
+        Unsupported,
+    }
 
-    // Analyze each changed file
-    for cf in &changed {
-        let adapter = registry.adapter_for_path(&cf.path);
-        let is_test = adapter
-            .map(|ad| ad.is_test_file(&cf.path))
-            .unwrap_or_else(|| registry.is_test_file(&cf.path));
+    let preparsed: Vec<PreparsedChange> = changed
+        .par_iter()
+        .map(|cf| {
+            if let Some(adapter) = registry.adapter_for_path(&cf.path) {
+                let base_fa = if cf.kind != GitChangeKind::Added {
+                    let bpath = if cf.kind == GitChangeKind::Renamed {
+                        cf.old_path.as_deref().unwrap_or(&cf.path)
+                    } else {
+                        &cf.path
+                    };
+                    git::read_blob(repo_str, Some(base_str), bpath)
+                        .and_then(|src| adapter.analyze_file(&cf.path, &src))
+                } else {
+                    None
+                };
 
-        let mut fi = FileImpact {
-            path: cf.path.clone(),
-            change_kind: cf.kind,
-            is_supported: adapter.is_some(),
-            is_cosmetic: false,
-            is_test,
-            direct_dependents: 0,
-            blast_radius: 0,
-            affected_files: Vec::new(),
-            risk_score: 0,
-            finding_count: 0,
-        };
+                let head_fa = if cf.kind != GitChangeKind::Deleted {
+                    git::read_blob(repo_str, Some(head_str), &cf.path)
+                        .and_then(|src| adapter.analyze_file(&cf.path, &src))
+                } else {
+                    None
+                };
 
-        let Some(adapter) = adapter else {
-            // Check if this is a supported dependency manifest (package.json, pyproject.toml, requirements*.txt, Cargo.toml)
+                return PreparsedChange::Code(Box::new((base_fa, head_fa)));
+            }
+
             if let Some(mkind) = deps::classify_manifest(&cf.path) {
                 if deps::manifest_matches_lang_filter(mkind, registry.filter_name()) {
-                    fi.is_supported = true;
-                    out.analyzed_files += 1;
-
                     let base_src = if cf.kind != GitChangeKind::Added {
                         let bpath = if cf.kind == GitChangeKind::Renamed {
                             cf.old_path.as_deref().unwrap_or(&cf.path)
@@ -297,46 +321,74 @@ pub fn analyze_diff(
                     } else {
                         None
                     };
-
-                    let (is_cosmetic, dep_findings) = deps::analyze_manifest_diff(
+                    let (is_cosmetic, findings) = deps::analyze_manifest_diff(
                         &cf.path,
                         mkind,
                         base_src.as_deref(),
                         head_src.as_deref(),
                     );
-                    if is_cosmetic {
-                        fi.is_cosmetic = true;
-                        out.cosmetic_files += 1;
-                    } else {
-                        fi.risk_score += 2;
-                        for f in dep_findings {
-                            add_finding(&mut out, &mut fi, f);
-                        }
-                    }
+                    return PreparsedChange::Manifest {
+                        is_cosmetic,
+                        findings,
+                    };
                 }
             }
-            out.file_impacts.push(fi);
-            continue;
-        };
-        out.analyzed_files += 1;
 
-        let base_fa = if cf.kind != GitChangeKind::Added {
-            let bpath = if cf.kind == GitChangeKind::Renamed {
-                cf.old_path.as_deref().unwrap_or(&cf.path)
-            } else {
-                &cf.path
-            };
-            git::read_blob(repo_str, Some(base_str), bpath)
-                .and_then(|src| adapter.analyze_file(&cf.path, &src))
-        } else {
-            None
+            PreparsedChange::Unsupported
+        })
+        .collect();
+
+    let mut visited = vec![false; n_nodes];
+    let mut queue = VecDeque::with_capacity(n_nodes);
+
+    // Analyze each changed file
+    for (cf, parsed) in changed.iter().zip(preparsed) {
+        let adapter = registry.adapter_for_path(&cf.path);
+        let is_test = adapter
+            .map(|ad| ad.is_test_file(&cf.path))
+            .unwrap_or_else(|| registry.is_test_file(&cf.path));
+
+        let mut fi = FileImpact {
+            path: cf.path.clone(),
+            change_kind: cf.kind,
+            is_supported: false,
+            is_cosmetic: false,
+            is_test,
+            direct_dependents: 0,
+            blast_radius: 0,
+            affected_files: Vec::new(),
+            risk_score: 0,
+            finding_count: 0,
         };
 
-        let head_fa = if cf.kind != GitChangeKind::Deleted {
-            git::read_blob(repo_str, Some(head_str), &cf.path)
-                .and_then(|src| adapter.analyze_file(&cf.path, &src))
-        } else {
-            None
+        let (base_fa, head_fa) = match parsed {
+            PreparsedChange::Unsupported => {
+                out.file_impacts.push(fi);
+                continue;
+            }
+            PreparsedChange::Manifest {
+                is_cosmetic,
+                findings,
+            } => {
+                fi.is_supported = true;
+                out.analyzed_files += 1;
+                if is_cosmetic {
+                    fi.is_cosmetic = true;
+                    out.cosmetic_files += 1;
+                } else {
+                    fi.risk_score += 2;
+                    for f in findings {
+                        add_finding(&mut out, &mut fi, f);
+                    }
+                }
+                out.file_impacts.push(fi);
+                continue;
+            }
+            PreparsedChange::Code(pair) => {
+                fi.is_supported = true;
+                out.analyzed_files += 1;
+                *pair
+            }
         };
 
         // 1. Noise / Cosmetic check via semantic AST hash
