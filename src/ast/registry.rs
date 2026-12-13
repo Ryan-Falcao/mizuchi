@@ -1,0 +1,61 @@
+use crate::ast::python::PythonAdapter;
+use crate::ast::ts::TsAdapter;
+use crate::ast::LangAdapter;
+
+static PYTHON_ADAPTER: PythonAdapter = PythonAdapter;
+static TS_ADAPTER: TsAdapter = TsAdapter;
+
+pub struct LangRegistry {
+    adapters: &'static [&'static dyn LangAdapter],
+}
+
+static ALL_ADAPTERS: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER, &TS_ADAPTER];
+static PYTHON_ONLY: &[&dyn LangAdapter] = &[&PYTHON_ADAPTER];
+static TS_ONLY: &[&dyn LangAdapter] = &[&TS_ADAPTER];
+
+impl LangRegistry {
+    /// Returns the built-in registry containing all supported language adapters (Python, TypeScript/JS).
+    pub fn default_registry() -> Self {
+        Self {
+            adapters: ALL_ADAPTERS,
+        }
+    }
+
+    /// Returns a registry by language name (`"auto"`, `"all"`, `"python"`, `"py"`, `"ts"`, `"typescript"`, `"js"`, `"javascript"`).
+    pub fn by_name(lang_name: Option<&str>) -> Option<Self> {
+        match lang_name {
+            None | Some("auto") | Some("all") => Some(Self::default_registry()),
+            Some("python") | Some("py") => Some(Self {
+                adapters: PYTHON_ONLY,
+            }),
+            Some("ts") | Some("typescript") | Some("js") | Some("javascript") => Some(Self {
+                adapters: TS_ONLY,
+            }),
+            _ => None,
+        }
+    }
+
+    /// Finds the first adapter matching the given file path.
+    pub fn adapter_for_path(&self, path: &str) -> Option<&'static dyn LangAdapter> {
+        self.adapters
+            .iter()
+            .copied()
+            .find(|adapter| adapter.matches_path(path))
+    }
+
+    /// Returns `true` if any registered adapter classifies `path` as a test file.
+    pub fn is_test_file(&self, path: &str) -> bool {
+        if let Some(adapter) = self.adapter_for_path(path) {
+            return adapter.is_test_file(path);
+        }
+        self.adapters.iter().any(|adapter| adapter.is_test_file(path))
+    }
+}
+
+pub fn python_adapter() -> &'static dyn LangAdapter {
+    &PYTHON_ADAPTER
+}
+
+pub fn ts_adapter() -> &'static dyn LangAdapter {
+    &TS_ADAPTER
+}

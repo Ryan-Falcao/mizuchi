@@ -1,0 +1,23 @@
+[package]
+name = "mizuchi"
+version = "0.2.0"
+edition = "2021"
+description = "Deterministic Semantic Impact & Blast Radius Analyzer for Pull Requests — written in Rust + tree-sitter"
+license = "MIT"
+
+[lib]
+name = "mizuchi"
+path = "src/lib.rs"
+
+[[bin]]
+name = "mizu"
+path = "src/bin/mizu.rs"
+
+[[bin]]
+name = "mizuchi"
+path = "src/bin/mizuchi.rs"
+
+[dependencies]
+tree-sitter = "0.24"
+tree-sitter-python = "0.23"
+tree-sitter-typescript = "0.23"

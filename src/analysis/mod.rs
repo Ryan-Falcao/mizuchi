@@ -1,0 +1,619 @@
+use std::cmp::Ordering;
+use std::collections::VecDeque;
+use std::time::Instant;
+
+use crate::ast::registry::LangRegistry;
+use crate::ast::{FileAnalysis, LangAdapter, RouteInfo, SideEffects, SymbolInfo};
+use crate::core::contains_icase;
+use crate::git::{self, GitChangeKind};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    Info = 0,
+    Medium = 1,
+    High = 2,
+    Critical = 3,
+}
+
+impl Severity {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Critical => "CRITICAL",
+            Self::High => "HIGH",
+            Self::Medium => "MEDIUM",
+            Self::Info => "INFO",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FindingCode {
+    AuthDrop,
+    PublicRoute,
+    ContractBreak,
+    NewSideEffect,
+    UncoveredDiff,
+}
+
+impl FindingCode {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::AuthDrop => "AUTH-DROP",
+            Self::PublicRoute => "PUBLIC-ROUTE",
+            Self::ContractBreak => "CONTRACT-BREAK",
+            Self::NewSideEffect => "NEW-SIDE-EFFECT",
+            Self::UncoveredDiff => "UNCOVERED-DIFF",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Finding {
+    pub severity: Severity,
+    pub code: FindingCode,
+    pub file_path: String,
+    pub symbol_name: String,
+    pub line: u32,
+    pub title: String,
+    pub detail: String,
+    pub blast_radius: usize,
+    pub affected_files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileImpact {
+    pub path: String,
+    pub change_kind: GitChangeKind,
+    pub is_supported: bool,
+    pub is_cosmetic: bool,
+    pub is_test: bool,
+    pub direct_dependents: usize,
+    pub blast_radius: usize,
+    pub affected_files: Vec<String>,
+    pub risk_score: i32,
+    pub finding_count: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ImpactReport {
+    pub repo_path: String,
+    pub base_ref: String,
+    pub head_ref: String,
+    pub total_changed_files: usize,
+    pub analyzed_files: usize,
+    pub cosmetic_files: usize,
+    pub repo_indexed_files: usize,
+    pub critical_count: usize,
+    pub high_count: usize,
+    pub medium_count: usize,
+    pub elapsed_ms: f64,
+    pub file_impacts: Vec<FileImpact>,
+    pub findings: Vec<Finding>,
+}
+
+fn find_symbol_by_name<'a>(fa: &'a FileAnalysis, name: &str) -> Option<&'a SymbolInfo> {
+    fa.symbols.iter().find(|s| s.name == name)
+}
+
+fn find_route_match<'a>(fa: &'a FileAnalysis, target: &RouteInfo) -> Option<&'a RouteInfo> {
+    if let Some(exact) = fa
+        .routes
+        .iter()
+        .find(|r| r.method == target.method && r.path == target.path)
+    {
+        return Some(exact);
+    }
+    // Fallback: match by named handler if path was slightly edited (never match anonymous inline handlers)
+    if !target.handler_name.is_empty() && target.handler_name != "anonymous" {
+        return fa
+            .routes
+            .iter()
+            .find(|r| r.handler_name == target.handler_name);
+    }
+    None
+}
+
+fn file_references_symbol(fa: &FileAnalysis, short_name: &str) -> bool {
+    fa.call_names.iter().any(|c| c == short_name)
+        || fa.imports.iter().any(|imp| imp.imported_sym == short_name)
+}
+
+fn add_finding(rep: &mut ImpactReport, fi: &mut FileImpact, f: Finding) {
+    fi.finding_count += 1;
+    match f.severity {
+        Severity::Critical => {
+            rep.critical_count += 1;
+            fi.risk_score += 50;
+        }
+        Severity::High => {
+            rep.high_count += 1;
+            fi.risk_score += 25;
+        }
+        Severity::Medium => {
+            rep.medium_count += 1;
+            fi.risk_score += 10;
+        }
+        Severity::Info => {}
+    }
+    rep.findings.push(f);
+}
+
+pub fn analyze_diff(
+    repo_path: &str,
+    base_ref: &str,
+    head_ref: &str,
+    registry: &LangRegistry,
+) -> Option<ImpactReport> {
+    let t0 = Instant::now();
+    let repo_str = if repo_path.is_empty() { "." } else { repo_path };
+    let base_str = if base_ref.is_empty() { "HEAD~1" } else { base_ref };
+    let head_str = if head_ref.is_empty() { "HEAD" } else { head_ref };
+
+    let changed = git::get_changed_files(repo_str, Some(base_str), Some(head_str))?;
+
+    let mut out = ImpactReport {
+        repo_path: repo_str.to_string(),
+        base_ref: base_str.to_string(),
+        head_ref: head_str.to_string(),
+        total_changed_files: changed.len(),
+        analyzed_files: 0,
+        cosmetic_files: 0,
+        repo_indexed_files: 0,
+        critical_count: 0,
+        high_count: 0,
+        medium_count: 0,
+        elapsed_ms: 0.0,
+        file_impacts: Vec::new(),
+        findings: Vec::new(),
+    };
+
+    // Detect if any test files were modified in this diff
+    let any_test_changed = changed
+        .iter()
+        .any(|cf| registry.is_test_file(&cf.path));
+
+    // Index all matching repo files across all registered languages to build the Blast Radius graph
+    let all_tracked = git::list_repo_files(repo_str, Some(head_str), None).unwrap_or_default();
+    let mut repo_files: Vec<String> = all_tracked
+        .into_iter()
+        .filter(|p| registry.adapter_for_path(p).is_some())
+        .collect();
+
+    // Ensure deleted files are also represented as nodes so we can see who still imports them
+    for cf in &changed {
+        if cf.kind == GitChangeKind::Deleted
+            && registry.adapter_for_path(&cf.path).is_some()
+            && !repo_files.iter().any(|p| p == &cf.path)
+        {
+            repo_files.push(cf.path.clone());
+        }
+    }
+
+    let n_nodes = repo_files.len();
+    out.repo_indexed_files = n_nodes;
+
+    let mut indexed: Vec<FileAnalysis> = Vec::with_capacity(n_nodes);
+    let mut node_adapters: Vec<Option<&'static dyn LangAdapter>> = Vec::with_capacity(n_nodes);
+
+    for path in &repo_files {
+        let adapter = registry.adapter_for_path(path);
+        node_adapters.push(adapter);
+        let analysis = adapter
+            .and_then(|ad| {
+                if let Some(blob) = git::read_blob(repo_str, Some(head_str), path) {
+                    ad.analyze_file(path, &blob)
+                } else if let Some(blob) = git::read_blob(repo_str, Some(base_str), path) {
+                    // Deleted file: populate base analysis so module_name is known
+                    ad.analyze_file(path, &blob)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| FileAnalysis {
+                path: path.clone(),
+                ..Default::default()
+            });
+        indexed.push(analysis);
+    }
+
+    // Build reverse adjacency list: rev_adj[target] = list of files importing target
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for importer in 0..n_nodes {
+        let Some(imp_ad) = node_adapters[importer] else {
+            continue;
+        };
+        let fa = &indexed[importer];
+        for imp in &fa.imports {
+            for target in 0..n_nodes {
+                if target == importer {
+                    continue;
+                }
+                let same_lang = node_adapters[target]
+                    .map(|ad| ad.name() == imp_ad.name())
+                    .unwrap_or(false);
+                if !same_lang || indexed[target].module_name.is_empty() {
+                    continue;
+                }
+                if imp_ad.import_matches_module(
+                    &fa.path,
+                    &fa.module_name,
+                    imp,
+                    &indexed[target].path,
+                    &indexed[target].module_name,
+                ) && !rev_adj[target].contains(&importer)
+                {
+                    rev_adj[target].push(importer);
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; n_nodes];
+    let mut queue = VecDeque::with_capacity(n_nodes);
+
+    // Analyze each changed file
+    for cf in &changed {
+        let adapter = registry.adapter_for_path(&cf.path);
+        let is_test = adapter
+            .map(|ad| ad.is_test_file(&cf.path))
+            .unwrap_or_else(|| registry.is_test_file(&cf.path));
+
+        let mut fi = FileImpact {
+            path: cf.path.clone(),
+            change_kind: cf.kind,
+            is_supported: adapter.is_some(),
+            is_cosmetic: false,
+            is_test,
+            direct_dependents: 0,
+            blast_radius: 0,
+            affected_files: Vec::new(),
+            risk_score: 0,
+            finding_count: 0,
+        };
+
+        let Some(adapter) = adapter else {
+            out.file_impacts.push(fi);
+            continue;
+        };
+        out.analyzed_files += 1;
+
+        let base_fa = if cf.kind != GitChangeKind::Added {
+            let bpath = if cf.kind == GitChangeKind::Renamed {
+                cf.old_path.as_deref().unwrap_or(&cf.path)
+            } else {
+                &cf.path
+            };
+            git::read_blob(repo_str, Some(base_str), bpath)
+                .and_then(|src| adapter.analyze_file(&cf.path, &src))
+        } else {
+            None
+        };
+
+        let head_fa = if cf.kind != GitChangeKind::Deleted {
+            git::read_blob(repo_str, Some(head_str), &cf.path)
+                .and_then(|src| adapter.analyze_file(&cf.path, &src))
+        } else {
+            None
+        };
+
+        // 1. Noise / Cosmetic check via semantic AST hash
+        if let (Some(bfa), Some(hfa)) = (&base_fa, &head_fa) {
+            if bfa.semantic_hash == hfa.semantic_hash {
+                fi.is_cosmetic = true;
+                out.cosmetic_files += 1;
+                out.file_impacts.push(fi);
+                continue;
+            }
+        }
+
+        // 2. Compute Blast Radius via BFS on reverse dependency graph
+        let node_idx = repo_files.iter().position(|p| p == &cf.path);
+        visited.fill(false);
+        queue.clear();
+
+        if let Some(start_idx) = node_idx {
+            fi.direct_dependents = rev_adj[start_idx].len();
+            visited[start_idx] = true;
+            queue.push_back(start_idx);
+
+            while let Some(cur) = queue.pop_front() {
+                for &dep in &rev_adj[cur] {
+                    if !visited[dep] {
+                        visited[dep] = true;
+                        queue.push_back(dep);
+                        if !registry.is_test_file(&repo_files[dep]) {
+                            fi.blast_radius += 1;
+                            fi.affected_files.push(repo_files[dep].clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        fi.risk_score += (fi.blast_radius as i32) * 4;
+        if !fi.is_test {
+            fi.risk_score += 2;
+        }
+
+        // 3. Detector: AUTH-DROP & PUBLIC-ROUTE
+        if let Some(bfa) = &base_fa {
+            for br in &bfa.routes {
+                let hr = head_fa.as_ref().and_then(|hfa| find_route_match(hfa, br));
+                if br.has_auth_guard {
+                    if let Some(hr) = hr {
+                        if !hr.has_auth_guard {
+                            let f = Finding {
+                                severity: Severity::Critical,
+                                code: FindingCode::AuthDrop,
+                                file_path: cf.path.clone(),
+                                symbol_name: format!(
+                                    "{} {} ({})",
+                                    hr.method, hr.path, hr.handler_name
+                                ),
+                                line: hr.line,
+                                title: format!(
+                                    "Auth guard removed from route {} {}",
+                                    hr.method, hr.path
+                                ),
+                                detail: format!(
+                                    "Previously protected by [{}]; route is now unguarded",
+                                    br.auth_summary
+                                ),
+                                blast_radius: fi.blast_radius,
+                                affected_files: fi.affected_files.clone(),
+                            };
+                            add_finding(&mut out, &mut fi, f);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(hfa) = &head_fa {
+            for hr in &hfa.routes {
+                let br = base_fa.as_ref().and_then(|bfa| find_route_match(bfa, hr));
+                if br.is_none() && !hr.has_auth_guard {
+                    let sensitive = matches!(
+                        hr.method.as_str(),
+                        "POST" | "PUT" | "PATCH" | "DELETE"
+                    ) || contains_icase(&hr.path, "admin")
+                        || contains_icase(&hr.path, "user")
+                        || contains_icase(&hr.path, "billing");
+                    if sensitive {
+                        let f = Finding {
+                            severity: Severity::High,
+                            code: FindingCode::PublicRoute,
+                            file_path: cf.path.clone(),
+                            symbol_name: format!(
+                                "{} {} ({})",
+                                hr.method, hr.path, hr.handler_name
+                            ),
+                            line: hr.line,
+                            title: format!(
+                                "New sensitive route without auth guard: {} {}",
+                                hr.method, hr.path
+                            ),
+                            detail: "No auth guard, middleware, or decorator detected on route handler"
+                                .to_string(),
+                            blast_radius: fi.blast_radius,
+                            affected_files: Vec::new(),
+                        };
+                        add_finding(&mut out, &mut fi, f);
+                    }
+                }
+            }
+        }
+
+        // 4. Detector: CONTRACT-BREAK & NEW-SIDE-EFFECT
+        if let Some(bfa) = &base_fa {
+            if !fi.is_test {
+                for bs in &bfa.symbols {
+                    let hs = head_fa
+                        .as_ref()
+                        .and_then(|hfa| find_symbol_by_name(hfa, &bs.name));
+
+                    // Gather symbol-specific callers from reverse graph
+                    let mut sym_callers = Vec::new();
+                    if let Some(nidx) = node_idx {
+                        for j in 0..n_nodes {
+                            if j != nidx
+                                && visited[j]
+                                && !registry.is_test_file(&repo_files[j])
+                                && file_references_symbol(&indexed[j], &bs.short_name)
+                            {
+                                sym_callers.push(repo_files[j].clone());
+                            }
+                        }
+                    }
+                    let (eff_blast, eff_list) = if !sym_callers.is_empty() {
+                        (sym_callers.len(), sym_callers)
+                    } else {
+                        (fi.blast_radius, fi.affected_files.clone())
+                    };
+
+                    if bs.is_public && hs.is_none() {
+                        let f = Finding {
+                            severity: if eff_blast > 0 {
+                                Severity::Critical
+                            } else {
+                                Severity::High
+                            },
+                            code: FindingCode::ContractBreak,
+                            file_path: cf.path.clone(),
+                            symbol_name: bs.name.clone(),
+                            line: bs.line,
+                            title: format!("Public symbol removed: {}{}", bs.name, bs.params_sig),
+                            detail: if eff_blast > 0 {
+                                format!("Referenced by {eff_blast} dependent file(s) in repo")
+                            } else {
+                                "Removed from module public surface".to_string()
+                            },
+                            blast_radius: eff_blast,
+                            affected_files: eff_list,
+                        };
+                        add_finding(&mut out, &mut fi, f);
+                        continue;
+                    }
+
+                    let Some(hs) = hs else {
+                        continue;
+                    };
+
+                    if bs.is_public {
+                        let params_changed = bs.params_sig != hs.params_sig;
+                        let ret_changed = bs.return_type != hs.return_type;
+                        let async_flipped = bs.is_async != hs.is_async;
+
+                        if params_changed || ret_changed || async_flipped {
+                            let bret = if bs.return_type.is_empty() {
+                                "(none)"
+                            } else {
+                                &bs.return_type
+                            };
+                            let hret = if hs.return_type.is_empty() {
+                                "(none)"
+                            } else {
+                                &hs.return_type
+                            };
+
+                            let (title, detail) = if async_flipped {
+                                (
+                                    format!("Sync/async contract flipped on {}", hs.name),
+                                    format!(
+                                        "Changed from {} -> {}",
+                                        if bs.is_async { "async" } else { "sync" },
+                                        if hs.is_async { "async" } else { "sync" }
+                                    ),
+                                )
+                            } else if params_changed && ret_changed {
+                                (
+                                    format!("Signature and return type changed on {}", hs.name),
+                                    format!(
+                                        "{} -> {}  |  return: {bret} -> {hret}",
+                                        bs.params_sig, hs.params_sig
+                                    ),
+                                )
+                            } else if params_changed {
+                                (
+                                    format!("Parameter signature changed on {}", hs.name),
+                                    format!("{} -> {}", bs.params_sig, hs.params_sig),
+                                )
+                            } else {
+                                (
+                                    format!("Return type changed on {}", hs.name),
+                                    format!("{bret} -> {hret}"),
+                                )
+                            };
+
+                            let f = Finding {
+                                severity: if eff_blast > 0 {
+                                    Severity::Critical
+                                } else {
+                                    Severity::High
+                                },
+                                code: FindingCode::ContractBreak,
+                                file_path: cf.path.clone(),
+                                symbol_name: hs.name.clone(),
+                                line: hs.line,
+                                title,
+                                detail,
+                                blast_radius: eff_blast,
+                                affected_files: eff_list.clone(),
+                            };
+                            add_finding(&mut out, &mut fi, f);
+                        }
+                    }
+
+                    // New side effects introduced in an existing function
+                    let added_se = hs.side_effects.difference(bs.side_effects);
+                    if !added_se.is_empty() {
+                        let f = Finding {
+                            severity: if added_se.contains(SideEffects::SHELL_EXEC) {
+                                Severity::High
+                            } else {
+                                Severity::Medium
+                            },
+                            code: FindingCode::NewSideEffect,
+                            file_path: cf.path.clone(),
+                            symbol_name: hs.name.clone(),
+                            line: hs.line,
+                            title: format!("New side-effect introduced in {}()", hs.name),
+                            detail: format!("Added: [{}]", added_se.format_list()),
+                            blast_radius: eff_blast,
+                            affected_files: eff_list,
+                        };
+                        add_finding(&mut out, &mut fi, f);
+                    }
+                }
+            }
+        }
+
+        // Also flag newly added functions with dangerous SHELL/EXEC side effects
+        if let Some(hfa) = &head_fa {
+            if !fi.is_test {
+                for hs in &hfa.symbols {
+                    let bs = base_fa
+                        .as_ref()
+                        .and_then(|bfa| find_symbol_by_name(bfa, &hs.name));
+                    if bs.is_none() && hs.side_effects.contains(SideEffects::SHELL_EXEC) {
+                        let f = Finding {
+                            severity: Severity::High,
+                            code: FindingCode::NewSideEffect,
+                            file_path: cf.path.clone(),
+                            symbol_name: hs.name.clone(),
+                            line: hs.line,
+                            title: format!(
+                                "New function executes shell/dynamic code: {}()",
+                                hs.name
+                            ),
+                            detail: format!("Detected: [{}]", hs.side_effects.format_list()),
+                            blast_radius: fi.blast_radius,
+                            affected_files: Vec::new(),
+                        };
+                        add_finding(&mut out, &mut fi, f);
+                    }
+                }
+            }
+        }
+
+        // 5. Detector: UNCOVERED-DIFF
+        if !fi.is_test && !any_test_changed && (fi.blast_radius >= 1 || fi.finding_count > 0) {
+            let f = Finding {
+                severity: Severity::Medium,
+                code: FindingCode::UncoveredDiff,
+                file_path: cf.path.clone(),
+                symbol_name: cf.path.clone(),
+                line: 1,
+                title: format!("High-impact module modified without test updates: {}", cf.path),
+                detail: format!(
+                    "Blast radius: {} dependent file(s), 0 test files updated in diff",
+                    fi.blast_radius
+                ),
+                blast_radius: fi.blast_radius,
+                affected_files: Vec::new(),
+            };
+            add_finding(&mut out, &mut fi, f);
+        }
+
+        out.file_impacts.push(fi);
+    }
+
+    out.file_impacts.sort_by(|a, b| {
+        a.is_cosmetic
+            .cmp(&b.is_cosmetic)
+            .then_with(|| b.risk_score.cmp(&a.risk_score))
+            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+
+    out.findings.sort_by(|a, b| {
+        b.severity
+            .cmp(&a.severity)
+            .then_with(|| b.blast_radius.cmp(&a.blast_radius))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| Ordering::Equal)
+    });
+
+    out.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    Some(out)
+}

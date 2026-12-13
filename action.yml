@@ -1,0 +1,42 @@
+name: "Mizuchi (mizu) Semantic Impact Diff"
+description: "Deterministic Rust + tree-sitter semantic impact, blast radius, and security boundary analyzer for Pull Requests"
+
+inputs:
+  base-ref:
+    description: "Base git ref"
+    required: false
+    default: "origin/main"
+  head-ref:
+    description: "Head git ref"
+    required: false
+    default: "HEAD"
+  fail-on:
+    description: "Fail workflow if findings reach severity (critical | high | medium | none)"
+    required: false
+    default: "none"
+  lang:
+    description: "Language filter (auto | python | ts)"
+    required: false
+    default: "auto"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Build Mizuchi (mizu)
+      shell: bash
+      run: |
+        cargo build --manifest-path "${{ github.action_path }}/Cargo.toml" --release --bin mizu
+
+    - name: Run mizu
+      shell: bash
+      run: |
+        FAIL_ARG=""
+        if [ "${{ inputs.fail-on }}" != "none" ]; then
+          FAIL_ARG="--fail-on ${{ inputs.fail-on }}"
+        fi
+        "${{ github.action_path }}/target/release/mizu" diff \
+          --base "${{ inputs.base-ref }}" \
+          --head "${{ inputs.head-ref }}" \
+          --lang "${{ inputs.lang }}" \
+          --format markdown $FAIL_ARG > mizu-report.md
+        cat mizu-report.md >> "$GITHUB_STEP_SUMMARY"

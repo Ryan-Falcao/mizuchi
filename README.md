@@ -1,0 +1,117 @@
+<p align="center">
+  <img src="assets/mizuchi-banner.jpg" alt="Mizuchi — Japanese water-dragon sumi-e banner" width="100%" />
+</p>
+
+<h1 align="center">Mizuchi (<code>mizu</code>)</h1>
+
+<p align="center">
+  <strong>Deterministic Semantic Impact &amp; Blast Radius Analyzer for Pull Requests — written in safe Rust + <code>tree-sitter</code>.</strong>
+</p>
+
+> `git diff` compares lines of text (1970s). **Mizuchi** (`mizu`) sweeps across your entire code tree like a wave — comparing **behavior, contracts, security boundaries, and blast radius** in milliseconds, 100% offline, with zero LLM calls.
+
+---
+
+## Why Mizuchi (`mizu`)?
+
+AI coding agents generate Pull Requests up to 3x faster than human engineers can review them. Reviewers burn time reading formatting noise and miss subtle regressions:
+- An HTTP route silently losing `@login_required`, `Depends(get_current_user)`, `requireAuth`, `@UseGuards(...)`, or `getServerSession()`
+- A public function, method, or TypeScript `interface` changing its contract with 10+ downstream callers
+- A previously pure helper introducing `subprocess`/`child_process`, SQL, or network side effects
+- High-impact modules modified with zero test coverage updates
+
+`mizu` runs deterministically over your Git diff using **native `tree-sitter` AST parsing** and a **reverse dependency graph (BFS)** to tell you in milliseconds *what actually matters* and *in what order to review it*.
+
+---
+
+## Features (v0.2 — Python + TypeScript / JavaScript)
+
+- **Polyglot Multi-Language Engine:** Automatically analyzes Python (`.py`) and TypeScript / JavaScript (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts`).
+- **Zero-Noise Cosmetic Filtering:** Computes normalized semantic AST hashes (ignoring comments, blank lines, Prettier/Ruff/Black formatting, semicolons, trailing commas, and quote style churn) so reviewers can skip cosmetic files safely.
+- **Dependency Graph & Blast Radius:** Indexes repository imports/re-exports (including Python relative imports, TS/JS relative imports, `.js` ESM specifiers, `index.ts` barrel re-exports, and `@/` path aliases) and computes transitive blast radius via BFS.
+- **Deterministic Risk Detectors:**
+  - `AUTH-DROP` (**CRITICAL**): Detects removed auth guards across FastAPI/Flask (`@login_required`, `Depends(...)`), Express/Fastify (`router.use(auth)`, middleware args, `preHandler` hooks), NestJS (`@UseGuards(...)`, `@Public()` override), and Next.js App Router / Pages API (`getServerSession()`, `withAuth(...)`).
+  - `PUBLIC-ROUTE` (**HIGH**): Flags newly introduced mutating/sensitive HTTP routes without auth guards.
+  - `CONTRACT-BREAK` (**CRITICAL / HIGH**): Detects removed public functions/classes/methods, parameter signature changes, return type shifts, TS `export interface`/`type` edits, and sync ↔ async flips — escalated to `CRITICAL` when downstream callers exist.
+  - `NEW-SIDE-EFFECT` (**HIGH / MEDIUM**): Flags functions introducing new `SHELL/EXEC` (`subprocess`, `child_process`, `eval`), `DATABASE` (`cursor.execute`, `prisma.*`, `db.query`), `NETWORK` (`requests`, `fetch`, `axios`), `FILESYSTEM` (`open`, `fs.*`), or `ENV` (`os.environ`, `process.env`) side effects.
+  - `UNCOVERED-DIFF` (**MEDIUM**): Flags high-impact modified modules when no test files were updated in the diff.
+- **Multiple Renderers:** ANSI CLI output, GitHub PR Markdown (including auto-generated **Mermaid Blast Radius graph**), and machine-readable JSON.
+- **Safe Systems-First Rust Architecture:** `#![forbid(unsafe_code)]`, trait-based `LangAdapter` polymorphism, `LangRegistry`, zero shell-quoting bugs (`std::process::Command`), and `cargo clippy` clean across Linux, macOS, and Windows.
+
+---
+
+## Build from Source
+
+Requires Rust (`rustc` & `cargo`, edition 2021) and `git`.
+
+```bash
+cargo build --release
+cargo test
+```
+
+This builds both `target/release/mizu` (short primary CLI) and `target/release/mizuchi` (full-name alias).
+
+---
+
+## Usage
+
+```bash
+# Analyze last commit
+mizu diff HEAD~1..HEAD
+
+# Analyze branch against main
+mizu diff main..HEAD
+
+# Analyze uncommitted local changes against HEAD
+mizu diff --base HEAD --head WORKTREE
+
+# Scope to a single language (auto | python | ts)
+mizu diff main..HEAD --lang ts
+
+# Generate GitHub PR Markdown report with Mermaid Blast Radius graph
+mizu diff main..HEAD --format markdown
+
+# Output structured JSON for CI or AI coding agents
+mizu diff main..HEAD --format json
+
+# Enforce CI quality gate (exits with code 2 on CRITICAL findings)
+mizu diff main..HEAD --fail-on critical
+```
+
+---
+
+## Architecture
+
+```text
+assets/
+├── mizuchi-banner.jpg     # Sumi-e parchment banner for README
+└── mizuchi-icon.jpg       # Square water-dragon emblem / avatar
+src/
+├── lib.rs                 # Crate root (#![forbid(unsafe_code)])
+├── cli.rs                 # Shared CLI argument parser & CI exit-code gates
+├── bin/
+│   ├── mizu.rs            # Short primary CLI entrypoint (`mizu`)
+│   └── mizuchi.rs         # Full-name CLI alias (`mizuchi`)
+├── core/
+│   └── mod.rs             # FNV-1a 64-bit hashing & ASCII case-insensitive helpers
+├── git/
+│   └── mod.rs             # Git diff, blob reader, and repo file indexer
+├── ast/
+│   ├── mod.rs             # `LangAdapter` trait, `SideEffects` bitmask & AST data models
+│   ├── registry.rs        # Multi-language adapter registry & dispatch
+│   ├── python.rs          # Native tree-sitter Python AST & route/symbol extractor
+│   └── ts.rs              # Native tree-sitter TS/TSX/JS AST (Express/Fastify/NestJS/Next.js)
+├── analysis/
+│   └── mod.rs             # Reverse dependency graph, BFS Blast Radius & 5 detectors
+└── report/
+    └── mod.rs             # CLI, Markdown (+Mermaid), and JSON renderers
+```
+
+---
+
+## Roadmap
+
+- [x] **v0.1:** Core engine, Python AST analyzer, Blast Radius BFS, 5 deterministic detectors, CLI/Markdown/JSON renderers, CI + GitHub Action.
+- [x] **v0.2:** TypeScript / JavaScript adapter (`tree-sitter-typescript` + `tsx` for Express/Fastify/NestJS/Next.js), multi-language `LangRegistry`, Mizuchi (`mizu`) identity, and full migration to safe Rust (`#![forbid(unsafe_code)]`).
+- [ ] **v0.3:** SARIF 2.1 output for GitHub Code Scanning & dependency manifest (`pyproject.toml` / `package.json`) drift detector.
+- [ ] **v0.4:** Multi-threaded parallel file parsing (`rayon`) for 10,000+ file monorepos.
