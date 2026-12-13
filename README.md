@@ -24,10 +24,12 @@ AI coding agents generate Pull Requests up to 3x faster than human engineers can
 
 ---
 
-## Features (v0.6 — Python + TypeScript/JS + Rust + Go + Java + `.mizuchi.toml` + SARIF 2.1)
+## Features (v0.7 — 5 Languages + MCP Server for AI Agents + Pre-Edit Blast Radius + SARIF 2.1)
 
 - **Polyglot Multi-Language Engine:** Automatically analyzes **Python** (`.py`), **TypeScript / JavaScript** (`.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx`, `.mjs`, `.cjs`), **Rust** (`.rs`), **Go** (`.go`), and **Java** (`.java`) in the same repository via a pluggable `LangRegistry` (or scope with `--lang python|ts|rust|go|java`).
-- **Per-Repository Configuration (`.mizuchi.toml`):** Configure glob `ignore` paths, toggle individual detectors (`[rules]`), allowlist intentional public routes (`[auth].public_routes`), set default `lang`, `fail_on`, and `min_severity` (or pass `--config <path>`).
+- **Built-in MCP Server (`mizu mcp`):** Native JSON-RPC 2.0 Model Context Protocol stdio server exposing `mizu_analyze_diff`, `mizu_blast_radius`, and `mizu_inspect_file` so AI coding agents (Antigravity, Claude Code, Cursor, Codex) can check blast radius & security boundaries *before* editing code.
+- **Pre-Edit Blast Radius (`mizu impact <file>`):** Instantly inspect direct & transitive downstream dependents, public API contracts, and HTTP routes for any file before touching it.
+- **Per-Repository Configuration (`mizu init` & `.mizuchi.toml`):** Scaffold a repo-tailored `.mizuchi.toml` with `mizu init`, configure glob `ignore` paths, toggle individual detectors (`[rules]`), allowlist intentional public routes (`[auth].public_routes`), and set default `lang`, `fail_on`, and `min_severity`.
 - **Multi-Core Parallelism (`rayon`):** Repository file indexing, AST parsing, reverse dependency graph construction, and diff parsing all execute in parallel across CPU cores with 100% deterministic output ordering.
 - **Zero-Noise Cosmetic Filtering:** Computes normalized semantic AST hashes (ignoring comments, blank lines, Prettier/Ruff/Black/`rustfmt`/`gofmt` formatting, semicolons, trailing commas, and quote style churn) so reviewers can skip cosmetic files safely.
 - **Dependency Graph & Blast Radius:** Indexes repository imports/re-exports (Python, TS/JS, Rust, Go packages, and Java packages/classes) and computes transitive blast radius via BFS.
@@ -85,7 +87,39 @@ mizu diff main..HEAD --format sarif > mizu.sarif
 
 # Enforce CI quality gate (exits with code 2 on CRITICAL findings)
 mizu diff main..HEAD --fail-on critical
+
+# Inspect pre-edit blast radius, public contract & routes for any file
+mizu impact src/services/billing.ts
+mizu impact src/services/billing.ts --format json
+
+# Generate a starter .mizuchi.toml for the current repository
+mizu init
+
+# Start the MCP stdio server for AI coding agents
+mizu mcp
 ```
+
+---
+
+## MCP Server Integration (AI Coding Agents)
+
+Add Mizuchi to any MCP client (Antigravity, Claude Code, Cursor, Codex):
+
+```json
+{
+  "mcpServers": {
+    "mizuchi": {
+      "command": "mizu",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+Exposed MCP tools:
+- `mizu_blast_radius` — Pre-edit direct & transitive dependents, public symbols, and routes for any file.
+- `mizu_analyze_diff` — Deterministic PR/diff impact report (`json`, `markdown`, or `sarif`).
+- `mizu_inspect_file` — Tree-sitter symbol signatures, runtime side effects, and HTTP route/auth extraction.
 
 ---
 
@@ -130,6 +164,8 @@ src/
 ├── cli.rs                 # Shared CLI argument parser & CI exit-code gates
 ├── config/
 │   └── mod.rs             # `.mizuchi.toml` config parser & glob matcher
+├── mcp/
+│   └── mod.rs             # Zero-dependency JSON-RPC 2.0 MCP stdio server (`mizu mcp`)
 ├── bin/
 │   ├── mizu.rs            # Short primary CLI entrypoint (`mizu`)
 │   └── mizuchi.rs         # Full-name CLI alias (`mizuchi`)
@@ -162,3 +198,4 @@ src/
 - [x] **v0.4:** Multi-threaded parallel file parsing (`rayon`) + native Rust language adapter (`tree-sitter-rust`, Axum/Actix/Rocket, dogfooding).
 - [x] **v0.5:** Native Go (`.go`) language adapter (`net/http`, Gin, Echo, Fiber, `go.mod` drift), end-to-end CLI binary test suite, and automated cross-platform GitHub Release workflow.
 - [x] **v0.6:** Per-repo `.mizuchi.toml` configuration (glob `ignore`, rule toggles, public route allowlists) + native Java (`.java`) adapter (Spring Boot / JAX-RS + `pom.xml` drift).
+- [x] **v0.7:** `mizu init` config scaffolder, `mizu impact <file>` pre-edit blast radius CLI, and native zero-dependency MCP stdio server (`mizu mcp`) for AI coding agents.

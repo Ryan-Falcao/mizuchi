@@ -1,6 +1,7 @@
 use std::fs;
+use std::io::Write;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 struct CliTempRepo {
     path: PathBuf,
@@ -178,4 +179,143 @@ fn test_cli_diff_exit_codes_and_formats() {
         .output()
         .expect("run mizu clean worktree");
     assert_eq!(clean.status.code(), Some(0));
+}
+
+#[test]
+fn test_cli_init_command() {
+    let repo = CliTempRepo::new("init");
+    repo.git(&["init", "-q"]);
+    repo.git(&["config", "user.email", "test@mizuchi.dev"]);
+    repo.git(&["config", "user.name", "MizuchiTest"]);
+    repo.write_file("src/app.py", "def main():\n    return 1\n");
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "init"]);
+
+    let out = Command::new(mizu_bin())
+        .args(["init", "--repo", repo.path.to_str().unwrap()])
+        .output()
+        .expect("run mizu init");
+    assert_eq!(out.status.code(), Some(0));
+    let cfg_path = repo.path.join(".mizuchi.toml");
+    assert!(cfg_path.exists());
+    let content = fs::read_to_string(&cfg_path).expect("read .mizuchi.toml");
+    assert!(content.contains("python"));
+    assert!(content.contains("[rules]"));
+
+    // Second run without --force must fail cleanly
+    let dup = Command::new(mizu_bin())
+        .args(["init", "--repo", repo.path.to_str().unwrap()])
+        .output()
+        .expect("run mizu init duplicate");
+    assert_eq!(dup.status.code(), Some(1));
+
+    // With --force must succeed
+    let forced = Command::new(mizu_bin())
+        .args(["init", "--repo", repo.path.to_str().unwrap(), "--force"])
+        .output()
+        .expect("run mizu init --force");
+    assert_eq!(forced.status.code(), Some(0));
+}
+
+#[test]
+fn test_cli_impact_and_mcp_stdio_server() {
+    let repo = CliTempRepo::new("impact_mcp");
+    repo.git(&["init", "-q"]);
+    repo.git(&["config", "user.email", "test@mizuchi.dev"]);
+    repo.git(&["config", "user.name", "MizuchiTest"]);
+
+    repo.write_file(
+        "src/services/billing.ts",
+        "export function calculateInvoice(amount: number): number {\n  return amount * 1.1;\n}\n",
+    );
+    repo.write_file(
+        "src/services/index.ts",
+        "export { calculateInvoice } from './billing';\n",
+    );
+    repo.write_file(
+        "src/routes/admin.ts",
+        concat!(
+            "import { calculateInvoice } from '../services';\n",
+            "router.post('/api/admin/charge', requireAuth, async (req, res) => {\n",
+            "  res.json({ total: calculateInvoice(50) });\n",
+            "});\n",
+        ),
+    );
+    repo.git(&["add", "."]);
+    repo.git(&["commit", "-q", "-m", "base"]);
+
+    let repo_str = repo.path.to_str().unwrap();
+
+    // 1. Test `mizu impact` CLI + JSON
+    let imp_json = Command::new(mizu_bin())
+        .args([
+            "impact",
+            "src/services/billing.ts",
+            "--repo",
+            repo_str,
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run mizu impact json");
+    assert_eq!(imp_json.status.code(), Some(0));
+    let imp_str = String::from_utf8_lossy(&imp_json.stdout);
+    assert!(imp_str.contains("\"blast_radius\": 2"));
+    assert!(imp_str.contains("src/services/index.ts"));
+    assert!(imp_str.contains("src/routes/admin.ts"));
+    assert!(imp_str.contains("\"name\": \"calculateInvoice\""));
+
+    // 2. Test `mizu mcp` JSON-RPC 2.0 stdio protocol
+    let mut child = Command::new(mizu_bin())
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn mizu mcp");
+
+    let repo_json = repo_str.replace('\\', "\\\\");
+    {
+        let stdin = child.stdin.as_mut().expect("open mcp stdin");
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{{}}}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{{\"name\":\"mizu_blast_radius\",\"arguments\":{{\"repo\":\"{repo_json}\",\"file\":\"src/services/billing.ts\"}}}}}}"
+        )
+        .unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{{\"name\":\"mizu_inspect_file\",\"arguments\":{{\"repo\":\"{repo_json}\",\"file\":\"src/routes/admin.ts\"}}}}}}"
+        )
+        .unwrap();
+    }
+
+    let output = child.wait_with_output().expect("wait mizu mcp");
+    assert_eq!(output.status.code(), Some(0));
+    let resp = String::from_utf8_lossy(&output.stdout);
+    let lines: Vec<&str> = resp.lines().collect();
+    // 4 responses (notification produces no response)
+    assert_eq!(lines.len(), 4, "unexpected MCP responses:\n{resp}");
+    assert!(lines[0].contains("\"protocolVersion\":\"2024-11-05\""));
+    assert!(lines[0].contains("\"name\":\"mizuchi\""));
+    assert!(lines[1].contains("\"mizu_analyze_diff\""));
+    assert!(lines[1].contains("\"mizu_blast_radius\""));
+    assert!(lines[1].contains("\"mizu_inspect_file\""));
+    assert!(lines[2].contains("\"isError\":false"));
+    assert!(lines[2].contains("src/routes/admin.ts"));
+    assert!(lines[3].contains("\"isError\":false"));
+    assert!(lines[3].contains("/api/admin/charge"));
 }

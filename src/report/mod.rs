@@ -1,6 +1,6 @@
 use std::io::{self, Write};
 
-use crate::analysis::{ImpactReport, Severity};
+use crate::analysis::{FileBlastQuery, ImpactReport, Severity};
 use crate::cli::MIZU_VERSION;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -486,6 +486,179 @@ fn render_sarif<W: Write>(out: &mut W, rep: &ImpactReport) -> io::Result<()> {
     writeln!(out, "    }}")?;
     writeln!(out, "  ]")?;
     writeln!(out, "}}")
+}
+
+pub fn write_json_str<W: Write>(out: &mut W, s: &str) -> io::Result<()> {
+    write_json_escaped(out, s)
+}
+
+pub fn render_file_impact<W: Write>(
+    out: &mut W,
+    q: &FileBlastQuery,
+    as_json: bool,
+    use_color: bool,
+) -> io::Result<()> {
+    if as_json {
+        writeln!(out, "{{")?;
+        write!(out, "  \"path\": ")?;
+        write_json_escaped(out, &q.path)?;
+        writeln!(out, ",")?;
+        write!(out, "  \"module_name\": ")?;
+        write_json_escaped(out, &q.module_name)?;
+        writeln!(out, ",")?;
+        writeln!(out, "  \"repo_indexed_files\": {},", q.repo_indexed_files)?;
+        writeln!(
+            out,
+            "  \"direct_dependents_count\": {},",
+            q.direct_dependents.len()
+        )?;
+        writeln!(out, "  \"blast_radius\": {},", q.transitive_dependents.len())?;
+        writeln!(out, "  \"elapsed_ms\": {:.3},", q.elapsed_ms)?;
+
+        write!(out, "  \"direct_dependents\": [")?;
+        for (i, d) in q.direct_dependents.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b", ")?;
+            }
+            write_json_escaped(out, d)?;
+        }
+        writeln!(out, "],")?;
+
+        write!(out, "  \"transitive_dependents\": [")?;
+        for (i, d) in q.transitive_dependents.iter().enumerate() {
+            if i > 0 {
+                out.write_all(b", ")?;
+            }
+            write_json_escaped(out, d)?;
+        }
+        writeln!(out, "],")?;
+
+        writeln!(out, "  \"symbols\": [")?;
+        for (i, s) in q.symbols.iter().enumerate() {
+            writeln!(out, "    {{")?;
+            write!(out, "      \"name\": ")?;
+            write_json_escaped(out, &s.name)?;
+            writeln!(out, ",")?;
+            write!(out, "      \"params\": ")?;
+            write_json_escaped(out, &s.params_sig)?;
+            writeln!(out, ",")?;
+            write!(out, "      \"return_type\": ")?;
+            write_json_escaped(out, &s.return_type)?;
+            writeln!(out, ",")?;
+            writeln!(out, "      \"line\": {},", s.line)?;
+            writeln!(out, "      \"public\": {},", s.is_public)?;
+            writeln!(out, "      \"async\": {},", s.is_async)?;
+            write!(out, "      \"side_effects\": ")?;
+            write_json_escaped(out, &s.side_effects.format_list())?;
+            writeln!(out)?;
+            let comma = if i + 1 < q.symbols.len() { "," } else { "" };
+            writeln!(out, "    }}{comma}")?;
+        }
+        writeln!(out, "  ],")?;
+
+        writeln!(out, "  \"routes\": [")?;
+        for (i, r) in q.routes.iter().enumerate() {
+            writeln!(out, "    {{")?;
+            write!(out, "      \"method\": ")?;
+            write_json_escaped(out, &r.method)?;
+            writeln!(out, ",")?;
+            write!(out, "      \"path\": ")?;
+            write_json_escaped(out, &r.path)?;
+            writeln!(out, ",")?;
+            write!(out, "      \"handler\": ")?;
+            write_json_escaped(out, &r.handler_name)?;
+            writeln!(out, ",")?;
+            writeln!(out, "      \"line\": {},", r.line)?;
+            writeln!(out, "      \"has_auth_guard\": {},", r.has_auth_guard)?;
+            write!(out, "      \"auth_summary\": ")?;
+            write_json_escaped(out, &r.auth_summary)?;
+            writeln!(out)?;
+            let comma = if i + 1 < q.routes.len() { "," } else { "" };
+            writeln!(out, "    }}{comma}")?;
+        }
+        writeln!(out, "  ]")?;
+        return writeln!(out, "}}");
+    }
+
+    let c_reset = if use_color { "\x1b[0m" } else { "" };
+    let c_bold = if use_color { "\x1b[1m" } else { "" };
+    let c_dim = if use_color { "\x1b[2m" } else { "" };
+    let c_cyan = if use_color { "\x1b[36m" } else { "" };
+    let c_yellow = if use_color { "\x1b[33m" } else { "" };
+    let c_green = if use_color { "\x1b[32m" } else { "" };
+
+    writeln!(
+        out,
+        "\n{c_bold}{c_cyan}Mizuchi (mizu){c_reset}  Pre-Edit Blast Radius  {c_dim}({}){c_reset}",
+        q.path
+    )?;
+    writeln!(
+        out,
+        "========================================================================"
+    )?;
+    writeln!(
+        out,
+        "Module: {}  |  Direct dependents: {}  |  Blast radius: {}  |  Indexed: {}",
+        q.module_name,
+        q.direct_dependents.len(),
+        q.transitive_dependents.len(),
+        q.repo_indexed_files
+    )?;
+    writeln!(out, "{c_dim}Latency: {:.2} ms{c_reset}\n", q.elapsed_ms)?;
+
+    if q.transitive_dependents.is_empty() {
+        writeln!(out, "{c_green}No downstream non-test dependents detected.{c_reset}")?;
+    } else {
+        writeln!(out, "{c_bold}AFFECTED DOWNSTREAM FILES{c_reset}")?;
+        for dep in &q.transitive_dependents {
+            let tag = if q.direct_dependents.contains(dep) {
+                "direct"
+            } else {
+                "transitive"
+            };
+            writeln!(out, "  -> {dep}  {c_dim}({tag}){c_reset}")?;
+        }
+    }
+
+    let public_syms: Vec<_> = q.symbols.iter().filter(|s| s.is_public).collect();
+    if !public_syms.is_empty() {
+        writeln!(out, "\n{c_bold}PUBLIC CONTRACT SYMBOLS ({}){c_reset}", public_syms.len())?;
+        for s in public_syms {
+            let async_kw = if s.is_async { "async " } else { "" };
+            let ret = if s.return_type.is_empty() {
+                String::new()
+            } else {
+                format!(" -> {}", s.return_type)
+            };
+            let se = if s.side_effects.is_empty() {
+                String::new()
+            } else {
+                format!("  {c_yellow}[{}]{c_reset}", s.side_effects.format_list())
+            };
+            writeln!(
+                out,
+                "  L{:<4} {async_kw}{}{}{ret}{se}",
+                s.line, s.name, s.params_sig
+            )?;
+        }
+    }
+
+    if !q.routes.is_empty() {
+        writeln!(out, "\n{c_bold}HTTP ROUTES ({}){c_reset}", q.routes.len())?;
+        for r in &q.routes {
+            let guard = if r.has_auth_guard {
+                format!("{c_green}[AUTH: {}]{c_reset}", r.auth_summary)
+            } else {
+                format!("{c_yellow}[UNGUARDED]{c_reset}")
+            };
+            writeln!(
+                out,
+                "  L{:<4} {:<6} {}  ({})  {guard}",
+                r.line, r.method, r.path, r.handler_name
+            )?;
+        }
+    }
+    writeln!(out)
 }
 
 pub fn render_report<W: Write>(

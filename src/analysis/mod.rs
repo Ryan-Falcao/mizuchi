@@ -153,6 +153,154 @@ fn add_finding(rep: &mut ImpactReport, fi: &mut FileImpact, f: Finding, config: 
     rep.findings.push(f);
 }
 
+#[derive(Debug, Clone)]
+pub struct FileBlastQuery {
+    pub path: String,
+    pub module_name: String,
+    pub repo_indexed_files: usize,
+    pub direct_dependents: Vec<String>,
+    pub transitive_dependents: Vec<String>,
+    pub symbols: Vec<SymbolInfo>,
+    pub routes: Vec<RouteInfo>,
+    pub elapsed_ms: f64,
+}
+
+/// Computes the pre-edit blast radius, direct/transitive dependents, public symbols, and routes
+/// for a single file at `git_ref` (default `"WORKTREE"`).
+pub fn analyze_file_impact(
+    repo_path: &str,
+    target_path: &str,
+    git_ref: &str,
+    registry: &LangRegistry,
+) -> Option<FileBlastQuery> {
+    let t0 = Instant::now();
+    let repo_str = if repo_path.is_empty() { "." } else { repo_path };
+    let ref_str = if git_ref.is_empty() { "WORKTREE" } else { git_ref };
+    let norm_target = target_path
+        .replace('\\', "/")
+        .trim_start_matches("./")
+        .to_string();
+
+    let adapter = registry.adapter_for_path(&norm_target)?;
+    let all_tracked = git::list_repo_files(repo_str, Some(ref_str), None)?;
+    let mut repo_files: Vec<String> = all_tracked
+        .into_iter()
+        .filter(|p| registry.adapter_for_path(p).is_some())
+        .collect();
+
+    if !repo_files.iter().any(|p| p == &norm_target) {
+        repo_files.push(norm_target.clone());
+    }
+
+    let n_nodes = repo_files.len();
+    let indexed_pairs: Vec<(Option<&'static dyn LangAdapter>, FileAnalysis)> = repo_files
+        .par_iter()
+        .map(|path| {
+            let ad = registry.adapter_for_path(path);
+            let analysis = ad
+                .and_then(|a| {
+                    git::read_blob(repo_str, Some(ref_str), path)
+                        .and_then(|blob| a.analyze_file(path, &blob))
+                })
+                .unwrap_or_else(|| FileAnalysis {
+                    path: path.clone(),
+                    ..Default::default()
+                });
+            (ad, analysis)
+        })
+        .collect();
+
+    let (node_adapters, indexed): (Vec<Option<&'static dyn LangAdapter>>, Vec<FileAnalysis>) =
+        indexed_pairs.into_iter().unzip();
+
+    let outgoing_targets: Vec<Vec<usize>> = (0..n_nodes)
+        .into_par_iter()
+        .map(|importer| {
+            let Some(imp_ad) = node_adapters[importer] else {
+                return Vec::new();
+            };
+            let fa = &indexed[importer];
+            let mut targets = Vec::new();
+            for imp in &fa.imports {
+                for target in 0..n_nodes {
+                    if target == importer {
+                        continue;
+                    }
+                    let same_lang = node_adapters[target]
+                        .map(|ad| ad.name() == imp_ad.name())
+                        .unwrap_or(false);
+                    if !same_lang || indexed[target].module_name.is_empty() {
+                        continue;
+                    }
+                    if imp_ad.import_matches_module(
+                        &fa.path,
+                        &fa.module_name,
+                        imp,
+                        &indexed[target].path,
+                        &indexed[target].module_name,
+                    ) && !targets.contains(&target)
+                    {
+                        targets.push(target);
+                    }
+                }
+            }
+            targets
+        })
+        .collect();
+
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); n_nodes];
+    for (importer, targets) in outgoing_targets.into_iter().enumerate() {
+        for target in targets {
+            rev_adj[target].push(importer);
+        }
+    }
+
+    let start_idx = repo_files.iter().position(|p| p == &norm_target)?;
+    let target_fa = if indexed[start_idx].symbols.is_empty() && indexed[start_idx].routes.is_empty()
+    {
+        git::read_blob(repo_str, Some(ref_str), &norm_target)
+            .and_then(|blob| adapter.analyze_file(&norm_target, &blob))
+            .unwrap_or_else(|| indexed[start_idx].clone())
+    } else {
+        indexed[start_idx].clone()
+    };
+
+    let direct_dependents: Vec<String> = rev_adj[start_idx]
+        .iter()
+        .map(|&idx| repo_files[idx].clone())
+        .filter(|p| !registry.is_test_file(p))
+        .collect();
+
+    let mut visited = vec![false; n_nodes];
+    let mut queue = VecDeque::with_capacity(n_nodes);
+    let mut transitive_dependents = Vec::new();
+    visited[start_idx] = true;
+    queue.push_back(start_idx);
+
+    while let Some(cur) = queue.pop_front() {
+        for &dep in &rev_adj[cur] {
+            if !visited[dep] {
+                visited[dep] = true;
+                queue.push_back(dep);
+                if !registry.is_test_file(&repo_files[dep]) {
+                    transitive_dependents.push(repo_files[dep].clone());
+                }
+            }
+        }
+    }
+
+    Some(FileBlastQuery {
+        path: norm_target,
+        module_name: target_fa.module_name,
+        repo_indexed_files: n_nodes,
+        direct_dependents,
+        transitive_dependents,
+        symbols: target_fa.symbols,
+        routes: target_fa.routes,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
 pub fn analyze_diff(
     repo_path: &str,
     base_ref: &str,
